@@ -1,312 +1,97 @@
 # Attention backends
 
-Models say *what* attention to compute, and an attention backend decides *how*.
-Model code never imports a kernel, so the same model runs on a laptop with plain
-PyTorch and on an H100 with FlashAttention-3, and each backend is tested against
-the same reference. Each layer picks its own backend when it is built.
+Models describe *what* attention to compute; a backend decides *how*. Model
+code never imports a kernel, so the same model runs on a laptop with plain
+PyTorch and on an H100 with FlashAttention-3. As in vLLM, each layer picks its
+backend when it is built.
 
-```
-Qwen3Attention / MLAAttention
-      |
-      v
-layers.attention.Attention        # owns the layer's KV cache slice
-      |
-      v
-AttentionBackend                  # the interface
-      |
-      +-- TorchAttention          # PyTorch SDPA, any device, the reference
-      |
-      +-- FlashInferBackend       # FlashInfer's paged kernels + the Triton scatter, Ampere and newer
-      |
-      +-- FlashAttention3Backend  # FlashAttention-3 + a Triton cache scatter, Hopper only
-            |
-            +-- FlashMLABackend   # FA3, plus FlashMLA's decode for MLA models
-```
+## Backends
 
-## What is supported
+| Backend | Hardware | Layers | CUDA graphs |
+| --- | --- | --- | --- |
+| `torch` | CPU or any GPU | All; fp32, fp16, bf16 | None (eager) |
+| `flashinfer` | sm80+ (A100, H100), Linux | Standard attention; fp16, bf16; head size 64, 128 or 256 | Full + piecewise |
+| `flash_attn_3` | H100/H200, Linux x86_64 | Standard and MLA; fp16, bf16; head size up to 256, a multiple of 8 | Full + piecewise |
+| `flashmla` | H100/H200, Linux x86_64 | MLA only, with 512 + 64 latent dims; prefill runs on FA3 | Full + piecewise |
 
-### Backends
+`torch` is the reference: simple and correct, not fast. Use it for development
+and tests, not benchmarks. FlashAttention-2 is not supported, so MLA layers on
+an A100 fall back to `torch`. MLA layers on `flash_attn_3` get piecewise
+graphs only, because its decode expands latents rather than reading them
+directly.
 
-| Backend (name) | Runs on | Serves | KV page size | CUDA graphs | Splits decode from prefill |
-|---|---|---|---|---|---|
-| `torch` | Anything: CPU or any CUDA GPU | Any layer; fp32, fp16 or bf16 | Any multiple of 16 | No, always eager | Yes |
-| `flashinfer` | sm80 and newer (A100, H100, ...), Linux | Plain layers; fp16/bf16; head size 64, 128 or 256 | Any multiple of 16 | Full + piecewise | Yes |
-| `flash_attn_3` | H100 / H200 (sm90), Linux x86_64 | Plain and MLA layers; fp16/bf16; head size a multiple of 8, up to 256 | Any multiple of 16 | Full + piecewise | No |
-| `flashmla` | H100 / H200, Linux x86_64 | MLA layers with 512 + 64 latents; as FA3 otherwise | 64 | Full + piecewise | MLA layers split themselves |
+## Selection
 
-`torch` is written to be obviously correct, not fast. It is the backend for
-development and tests, not for benchmarks. `torch` and `flashmla` decode MLA
-latents directly (`mla_decode`); `flash_attn_3` expands them.
+Each layer describes itself as a `LayerSpec` (head size, head counts, dtype,
+and kind: `decoder` or `mla`) and takes:
 
-An A100 has a fast backend for plain layers, `flashinfer`; its MLA layers fall
-back to `torch`. FlashAttention-2 is not supported.
-
-### Selection
-
-Each layer chooses its backend in `__init__`, as vLLM's `Attention` does. It
-describes itself as a `LayerSpec`: head size, query and key head counts, dtype
-(the model's, which the runner sets as the default while building it), and kind:
-a plain `decoder` layer, or `mla` when it caches latents. Then:
-
-1. the name passed to `get_attention_backend()`, if any;
-2. otherwise `LEAN_VLLM_ATTENTION_BACKEND`;
-3. otherwise the first backend, in the order `flashmla`, `flash_attn_3`,
-   `flashinfer`, `torch`, that is available and whose
-   `validate_configuration(spec)` returns no reason against the layer.
-
-`validate_configuration`, named after vLLM's, checks `supported_dtypes`,
-`supports_head_size`, that query heads group evenly over key heads, and
-`supported_kinds`, and a backend can add its own checks (`flashmla` requires
-576-wide latents). So an fp32 layer takes `torch` even on an H100, an MLA layer
-never takes `flashinfer`, and `flashmla` never serves a plain layer. Layers of
-one model may end up on different backends; the runner logs the count per
-backend.
-
-`torch` is the last fallback, but it still checks dtype and head grouping, so
-automatic selection can fail; the error lists each backend's reasons. Naming a
-backend that is unavailable, or that cannot serve a layer, also raises an error
-listing the reasons rather than falling back, because a silent switch to a much
-slower backend in the middle of a benchmark is worse than a crash.
+1. the backend named by `LEAN_VLLM_ATTENTION_BACKEND`, if set;
+2. otherwise the first available backend among `flashmla`, `flash_attn_3`,
+   `flashinfer` and `torch` whose `validate_configuration(spec)` accepts it.
 
 ```bash
 LEAN_VLLM_ATTENTION_BACKEND=torch uv run python example.py
 ```
 
-When an MLA model's layers would take `flashmla`, `Config` switches the KV cache
-to 64-token pages and logs a warning. It resolves the backend from the spec the
-layers will build, before any layer exists.
+So an fp32 layer gets `torch` even on an H100, and layers of one model may use
+different backends. If the forced backend can't serve a layer, startup fails
+with the reason rather than silently falling back to a slower backend. When
+MLA layers get `flashmla`, the KV-cache block size switches to 64 tokens, the
+only size FlashMLA reads.
 
-### KV cache layout
+## Installing the kernels
 
-Backends see each layer's key and value caches as `(block, token, head, dim)`.
-Underneath they are NHD, that shape itself, or HND, `(block, head, token, dim)`,
-bound as a transposed view. HND keeps each head's slice of a block contiguous,
-which `NixlConnector` needs to read one rank's share of the heads, so every
-disaggregated engine runs on HND. `LEAN_VLLM_KV_CACHE_LAYOUT=HND` sets it otherwise, as
-vLLM's `VLLM_KV_CACHE_LAYOUT`. The Triton store and `torch` write by the cache's
-strides, FlashAttention-3 reads them, and FlashInfer is handed the HND tensor
-with its `HND` layout. MLA latents have no heads, so their layout never changes.
+- **FlashAttention-3, FlashInfer and Triton**: `uv sync --extra cuda` (Linux).
+  FA3 has no official wheel, so `pyproject.toml` pins a third-party x86_64
+  build. FlashInfer compiles its kernels on first use and needs `nvcc`.
+- **FlashMLA**: `uv sync --extra cuda --extra flashmla` (Linux x86_64, needs
+  `nvcc`). It builds from source; see [DeepSeek](deepseek-v2.md#quick-start).
 
-Graphs depend on every layer: the runner stays eager if any layer's backend
-reports `supports_cuda_graph()` false, and drops full graphs for piecewise if
-any layer's decode cannot be captured (`Attention.supports_full_cudagraph()`).
+## Interface
 
-### Installing the kernels
+`AttentionBackend` in `attention/abstract.py`:
 
-- **FlashAttention-3**: `uv sync --extra cuda`. Dao-AILab publishes no wheel,
-  so this installs a third-party build pinned by URL and hash in
-  `pyproject.toml`, for Linux on x86_64 against the pinned torch.
-- **FlashInfer**: also in the `cuda` extra, as `flashinfer-python` on Linux.
-  That wheel compiles its kernels on first use, so the machine needs `nvcc`.
-- **FlashMLA**: `uv sync --extra cuda --extra flashmla`, for Linux on x86_64.
-  There is no wheel, so this builds it from a pinned commit and needs `nvcc`;
-  see [deepseek-v2.md](deepseek-v2.md#running-it).
-- **Triton**: in the `cuda` extra. Its kernels compile on first use.
+| Method | Description |
+| --- | --- |
+| `store_kvcache` | Write this step's keys and values into the paged cache |
+| `prefill` | Attention over packed variable-length rows, reading cached keys when a row resumes |
+| `decode` | One query per row against the paged cache; the path full CUDA graphs capture |
+| `forward` | One step: `decode`, `prefill`, or both if the backend splits the batch |
+| `validate_configuration` | Why the backend can't serve a `LayerSpec`; empty if it can |
+| `get_kv_cache_shape` | The cache layout, which each backend owns |
+| `varlen_with_lse`, `mla_decode`, `store_latents` | MLA support |
 
-## What has been verified
+Inputs are packed, not padded: `prefill` takes `q` as
+`[num_tokens, num_heads, head_dim]` and `decode` as
+`[batch_size, num_heads, head_dim]`. Capability flags such as
+`supports_full_cudagraph()` and `split_decodes()` tell the runner which graph
+modes it can use.
 
-| Check | Where | Result |
-|---|---|---|
-| Every available backend against a dense reference: prefill, paged prefill, prefix-cache hits, decode, mixed batches, `varlen_with_lse` | Every machine the suite runs on | Pass |
-| An HND cache stores and attends as an NHD one | Every machine the suite runs on | Pass on CPU (`torch`); the GPU backends not run yet |
-| `mla_decode` against the reference at FlashMLA's shapes | CPU (`torch`); H100 (`flashmla`) | Pass on CPU; H100 result not recorded |
-| The CUDA backend against the reference | A100, back when that backend was FlashAttention-2 | Pass |
-| FlashAttention-3 suite | H100 | Not recorded, though both FA3 backends have served benchmarks there |
-| FlashInfer suite | Any sm80+ GPU | **Never run.** The backend was written against the `flashinfer-python` 0.7.0 API and has not executed a kernel |
-| Per-layer selection by dtype, head size, head count and kind; a forced backend that cannot serve a layer | Every machine | Pass |
-| The decode/prefill split: its slices, and a split step against the reference | Every machine (`torch` splits) | Pass |
-| FlashInfer's page table built from host lengths | CPU | Pass |
-| FlashInfer's full-graph wrappers: one per batch size over shared buffers, padded rows, re-planned before replay | CPU, with a fake wrapper | Pass; never captured on a GPU |
-| FlashInfer's ragged plan: one per lengths, shared by a step's layers and reused across steps | CPU, with a fake wrapper | Pass |
-| MLA backend order | Every machine | Pass |
-| FA3: one schedule per problem per step; full-graph schedules refilled before replay | CPU, with a fake kernel that does the arithmetic | Pass; never run on an H100 |
+## Design notes
 
-The reference is `dense_attention` in `tests/test_attention_backends.py`: the
-textbook formula, looped over heads, with no SDPA and no paging. Tests are
-parametrized over the backends available on the machine, so the same file runs
-on a laptop and on a GPU box.
+**Bottom-right causal mask.** With chunked prefill or prefix caching, a row has
+fewer queries than keys, and its queries are the last ones. PyTorch SDPA's
+`is_causal=True` aligns the mask top-left and silently gives wrong results
+then, so `torch` builds the mask from positions. FlashAttention aligns
+bottom-right.
 
-## How it works
+**Mixed batches.** A decode row is a prefill row with one query, so FA3 runs a
+mixed step in one call. `torch`, `flashinfer` and MLA layers split it instead,
+as vLLM's FlashInfer and MLA backends do: the runner puts one-query rows
+first, and `forward` sends them to `decode` and the rest to `prefill`.
 
-### The interface
+**Plan once per step.** FA3's tile schedule and FlashInfer's `plan()` are built
+on the step's first layer and reused by the others. Before a full graph
+replays, `before_full_graph_replay` refreshes them in fixed buffers.
 
-| Method | Required | What it does |
-|---|---|---|
-| `store_kvcache` | Yes | Scatters this step's keys and values into their cache slots |
-| `prefill` | Yes | Attends packed variable-length rows, reading cached keys when a row resumes |
-| `decode` | Yes | One query per row against the paged cache; the path CUDA graphs capture |
-| `forward` | Has a default | One step: decode for a pure-decode step, else prefill, or both halves when the backend splits |
-| `validate_configuration` | Has a default | Why the backend cannot serve a `LayerSpec`; empty if it can |
-| `get_kv_cache_shape` | Has a default | The cache layout, which is the backend's choice |
-| `varlen_with_lse` | For MLA layers | Attention over given keys, no cache, also returning the log-sum-exp |
-| `mla_decode`, `store_latents` | Optional | MLA decode over latents, and the latent cache's scatter |
+**KV-cache layout.** By default the cache is NHD, `(block, token, head, dim)`.
+Disaggregated prefill uses HND, `(block, head, token, dim)`, so each head's
+slice of a block is contiguous for NIXL reads. Set
+`LEAN_VLLM_KV_CACHE_LAYOUT=HND` to use it elsewhere.
 
-The KV cache layout belongs to the backend, which is why `store_kvcache` and
-`get_kv_cache_shape` live here. The runner asks each layer for its cache shape
-and allocates each layer's cache on its own, so layers on different backends
-may use different layouts: a plain `Attention` layer answers from its backend,
-and `MLAAttention` answers with its own latent layout
-([deepseek-v2.md](deepseek-v2.md)).
+## Status
 
-Capability flags tell the runner what a backend can do: `supports_cuda_graph()`,
-`supports_full_cudagraph()`, `split_decodes()`, `supports_mla_decode()`,
-`supports_full_cudagraph_mla_decode()` and `mla_block_size()`. One hook,
-`before_full_graph_replay(context, batch_size)`, runs on each layer's backend
-class before a full graph replays, to refresh state the graph reads but the
-host computes; it does nothing by default.
-
-### Tensor shapes
-
-Sequences are packed, not padded, and every backend takes and returns the same
-shapes.
-
-| | Shape |
-|---|---|
-| `prefill` q | `[num_tokens, num_heads, head_dim]` |
-| `prefill` k, v | `[num_tokens, num_kv_heads, head_dim]`, new tokens only |
-| `prefill` returns | `[num_tokens, num_heads, head_dim]` |
-| `decode` q | `[batch_size, num_heads, head_dim]` |
-| `decode` returns | `[batch_size, num_heads, head_dim]` |
-| `varlen_with_lse` k, v | `[num_keys, num_kv_heads, head_dim]`, no cache |
-| `varlen_with_lse` returns | output as `prefill`, and lse `[num_tokens, num_heads]` |
-| `mla_decode` q | `[batch_size * queries, num_heads, latent_dim]`, the same number of causal queries per row |
-| `mla_decode` returns | `[batch_size * queries, num_heads, v_dim]` |
-| `store_latents` latent | `[num_tokens, latent_dim]`, slot `-1` skips |
-
-### Causal masking is bottom-right aligned
-
-Under chunked prefill or prefix caching a row has fewer queries than keys, and
-its queries are the *last* `lq` of its `lk` keys. Query `j` (0-indexed) attends
-keys `0, ..., lk - lq + j`.
-
-`scaled_dot_product_attention(is_causal=True)` aligns top-left instead, and
-when `lq != lk` it silently returns a plausible but wrong answer. So
-`TorchAttention` builds the mask from absolute positions and never passes
-`is_causal`. FlashAttention has aligned bottom-right since 2.1, so the two
-agree.
-
-### Mixed batches, and the split into decode and prefill
-
-A step can hold prompt chunks and decode rows together. `prefill` already takes
-packed rows with fewer queries than keys, so a decode row is just a row with
-one query, and the bottom-right mask already fits it. FA3 runs a mixed step that
-way, in one call, as vLLM's FlashAttention backend does.
-
-A backend whose `split_decodes()` is true instead runs the step's one-query rows
-through `decode` and the rest through `prefill`, as vLLM's FlashInfer and MLA
-backends do (their `reorder_batch_threshold` is 1). The pieces:
-
-1. **Reorder.** `ModelRunner.prepare_batch` puts one-query rows first, stably,
-   like vLLM's `reorder_batch`. Only the token layout moves: `logits_indices`
-   still lists sampling rows in the scheduler's order, which is the order it
-   reads tokens back in.
-2. **Split.** `split_decodes_and_prefills(context)` counts the leading
-   one-query rows and slices the step into a decode context and a prefill
-   context, from the host lengths, without a sync. It is built on the first
-   layer's call and cached on the step's context, as are any plans made on it.
-3. **Run.** `AttentionBackend.forward` calls `decode` on the first `n` rows
-   and `prefill` on the rest, and writes both into one output.
-
-`MLAAttention` splits the same way and with the same helper, since it plays the
-part of vLLM's `MLACommonImpl`: its decode attends latents and its prefill
-expands them.
-
-A row decodes by its shape, so a one-token prompt chunk joins the decode side:
-attention cannot tell it from a decode. Sampling is decided separately, so it
-still does not sample unless it ends the prompt.
-
-`decode` on its own remains the pure-decode path, because that is the only shape
-a full CUDA graph can capture. The runner takes it only when **no** row is a
-prompt chunk. Checking that every query length is 1 would be wrong there: a
-prompt chunk can be one token long when the budget runs down to one, and unless
-it ends the prompt it must not sample.
-
-### FlashAttention-3's prefill reads the pages
-
-As vLLM's V1, a prefill reads every key from the pages, cold rows included:
-`attend` stores the step's keys first, then prefill calls
-`flash_attn_with_kvcache` with `page_table`. FA3's `flash_attn_varlen_func`
-takes no page table, so it serves only calls with no pages: warmup, before the
-cache exists, and MLA's new tokens.
-
-FA3 reads pages of any size, which is what made 16 tokens the default block
-size. FA2 required multiples of 256.
-
-### FlashAttention-3: one tile schedule per step
-
-Without a schedule, every paged FA3 call first runs a pass that splits the
-work across SMs. As vLLM does on FA3, the step's first layer to pose a
-problem builds that schedule with `get_scheduler_metadata`, and every later
-layer is handed it. The schedule and the kernel must be given the same
-arguments. Both take the longest key length from the page table's width, as
-`flash_attn_with_kvcache` does. A full graph reads its decode schedule from a
-buffer that `before_full_graph_replay` refills for the step's lengths, with
-the tail zeroed, as vLLM's `_store_scheduler_metadata` does.
-
-### FlashInfer: planned once per step
-
-FlashInfer splits each call into a host-side `plan()`, which builds the work
-schedule from the step's lengths, and a `run()` per layer. Like vLLM's metadata
-builder, the backend plans on the step's first layer and every later layer with
-the same shape reuses the plan. The planned wrappers live in
-`context.attn_metadata`, keyed by kernel and layer shape, so the next step's
-fresh context plans again.
-
-| Rows | Wrapper |
-|---|---|
-| Decode rows | `BatchDecodeWithPagedKVCacheWrapper`, on tensor cores when a key head serves more than 4 query heads, as vLLM chose |
-| Prompt rows | `BatchPrefillWithPagedKVCacheWrapper`, causal (bottom-right aligned), cold rows too, as vLLM's V1 |
-| No pages (warmup) | `BatchPrefillWithRaggedKVCacheWrapper` on this step's k and v |
-
-FlashInfer wants each row's pages packed (a CSR table), not the padded
-`block_tables`. The index pointers and last-page lengths come from the host
-lengths the runner already keeps, and the page gather runs on the device, so
-planning costs no sync. All wrappers share one zeroed 256 MiB workspace.
-
-The ragged wrapper is kept per layer shape and re-planned only when a step's
-host lengths differ from its plan's, so every layer of a warmup step shares one
-plan.
-
-The KV cache keeps the layout every backend uses (`[blocks, block_size, heads,
-dim]`, FlashInfer's `NHD`), and keys are stored by the same Triton scatter as
-FA3's.
-
-Full graphs capture FlashInfer's decode as vLLM does. A replay runs no
-Python inside the graph, so nothing would plan it; instead:
-
-1. **Fixed buffers.** One page table (indptr, indices, last-page lengths) sized
-   for the largest captured batch, allocated on the first capture, which is the
-   largest. Each graph's wrapper is built with `use_cuda_graph=True` over slices
-   of it, so the captured kernel reads those addresses.
-2. **A wrapper per batch size.** Under CUDA graphs a wrapper's batch size is
-   fixed, so each captured size gets its own, keyed by `full_graph_size` in the
-   context. It is planned on the capture's warmup pass, with the capture's
-   worst-case lengths, and the capture reuses that plan.
-3. **Re-plan before replay.** `_replay_full` calls `before_full_graph_replay`,
-   which plans that size's wrappers from the step's host lengths, padded to the
-   graph's batch size with empty rows (last-page length 1, as vLLM pads). The
-   plan copies into the fixed buffers, so the replay reads the new step.
-
-This is safe because, in CUDA-graph mode, FlashInfer 0.7.0 decides split-KV
-from the batch size alone (`scheduler.cuh`), so a re-plan never asks for kernels
-the graph did not capture. Each wrapper also allocates its own int workspace,
-so roughly 36 captured sizes cost a few hundred MiB on top of the KV cache.
-
-### Trade-offs of the torch backend
-
-`TorchAttention` pads every row to the step's longest, gathers all rows' pages
-into one contiguous tensor, and makes one masked SDPA call, with no host sync.
-Decode gathers the block table's full width, so it reads no lengths back either.
-The padding and the gathered copy cost memory traffic that grows with batch
-size and context length, and a step that mixes long chunks with decode rows
-spends compute on padding. Each key head's query heads fold into its query axis
-rather than going through `enable_gqa`. The backend still reports no CUDA graph
-support.
-
-## Next steps
-
-1. Run the suite with `flashinfer` on an H100, then serve a Qwen3 model on
-   `flashinfer` with FA3 disabled and compare against vLLM's FlashInfer backend.
-2. Capture a FlashInfer model's full graphs on a GPU and check its decode
-   against eager, then compare decode throughput with piecewise only.
-3. Run FA3's schedule on an H100: the suite, then Qwen3-8B against vLLM.
+`tests/test_attention_backends.py` checks every backend available on the
+machine against a dense reference. FA3 and FlashMLA have served benchmarks on
+an H100. **`flashinfer` has never run on a GPU**: it targets the
+`flashinfer-python` 0.7.0 API and is tested only on CPU, with fake wrappers.

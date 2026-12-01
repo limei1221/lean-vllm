@@ -11,15 +11,15 @@ On top of [nano-vLLM](#credit), lean-vLLM adds these vLLM features:
 
 - [Online serving](docs/online-serving.md): OpenAI-compatible streaming APIs,
   a separate engine process, cancellation, and Prometheus metrics.
-- [Scheduling](lean_vllm/engine/scheduler.py): mixed chunked-prefill/decode batches,
+- [Scheduling](docs/scheduling.md): mixed chunked-prefill/decode batches,
   priority scheduling, and async CPU/GPU overlap.
-- [Execution](lean_vllm/engine/compilation.py): piecewise Inductor compilation
+- [Execution](docs/piecewise-compilation-and-cuda-graphs.md): piecewise Inductor compilation
   and CUDA graphs for prefill and mixed batches.
 - [Attention backends](docs/attention-backends.md): per-layer selection of
   PyTorch, FlashAttention-3, FlashInfer, or FlashMLA.
 - [DeepSeek models](docs/deepseek-v2.md): MLA, MoE, YaRN, Triton MoE kernels,
   and expert parallelism.
-- [Speculative decoding](lean_vllm/spec_decode/): DeepSeek-V3 MTP drafting
+- [Speculative decoding](docs/mtp-speculative-decoding.md): DeepSeek-V3 MTP drafting
   with rejection sampling.
 - [Disaggregated prefill/decode](docs/disaggregated-prefill.md): separate
   engines connected by NIXL KV-cache transfer, GPU to GPU across different

@@ -1,275 +1,115 @@
-# DeepSeek-V2: MLA, MoE and YaRN
+# DeepSeek models
 
-lean-vLLM runs DeepSeek-V2 checkpoints (`DeepseekV2ForCausalLM`) alongside
-Qwen3. The model brings three things Qwen3 does not have, and each needed engine
-work:
+lean-vLLM runs DeepSeek-V2 and the DeepSeek-V3 architecture. They need three
+things Qwen3 doesn't:
 
 - **MLA** (multi-head latent attention): the KV cache stores one small latent
-  per token instead of full keys and values.
+  per token instead of per-head keys and values.
 - **MoE**: most layers route each token to a few of many experts.
-- **YaRN**: rope scaled for a long context.
-
-DeepSeek-V2-Lite-Chat has been served on an H100 and benchmarked against vLLM.
-Its output has been checked against transformers only on tiny random
-checkpoints, not yet on the real weights.
-
-## What is supported
-
-### Models
+- **YaRN**: RoPE scaling for long contexts.
 
 | Model | Status |
-|---|---|
-| DeepSeek-V2-Lite, V2-Lite-Chat (16B total, 2.4B active) | Runs; served and benchmarked on one H100 |
-| DeepSeek-V2 (236B) | Its extra features (`q_lora_rank`, group-limited routing) are tested on tiny checkpoints; never run at full size |
-| DeepSeek-V3 architecture (`DeepseekV3ForCausalLM`) | `noaux_tc` routing (sigmoid scores, correction bias) and skipping the MTP layer's weights are tested on tiny checkpoints; FP8 checkpoints are not supported, and no real V3-architecture model has run |
+| --- | --- |
+| DeepSeek-V2-Lite, V2-Lite-Chat (16B, 2.4B active) | Served and benchmarked on one H100 |
+| DeepSeek-V2 (236B) | Tested on tiny checkpoints only |
+| DeepSeek-V3 architecture | Tested on tiny checkpoints only; FP8 weights not supported |
 
-The runner picks the model class from `architectures` in `config.json`
-(`lean_vllm/models/__init__.py`).
+Outputs match transformers on tiny random checkpoints. Real-weight outputs
+have not yet been compared against vLLM.
 
-### Hardware and attention backends
+## Quick start
 
-Each MLA layer chooses its backend at init. The preference is `flashmla`, then
-`flash_attn_3` and `torch`; `flashinfer` serves no MLA layer. Set
-`LEAN_VLLM_ATTENTION_BACKEND` to force one.
-
-| Backend | Runs on | How decode reads the cache | CUDA graphs |
-|---|---|---|---|
-| `flashmla` | H100/H200 | FlashMLA kernel over the latents | full + piecewise |
-| `flash_attn_3` | H100/H200 | expands latents into keys and values | piecewise only |
-| `torch` | anything: CPU or any CUDA GPU | over the latents, in plain torch | none (eager) |
-
-`flashmla` switches the KV cache to 64-token pages, the only size its kernel
-reads. Off Hopper, MLA layers fall back to `torch`.
-
-The routed experts run a Triton kernel on CUDA and `F.grouped_mm` elsewhere.
-Set `LEAN_VLLM_MOE_BACKEND=triton|torch` to force one. The kernel's tile sizes
-come from a tuned config file when one matches the shape and GPU, and from
-vLLM's defaults otherwise; see [Tuning the MoE kernel](#tuning-the-moe-kernel).
-
-### Engine features
-
-| Feature | Status |
-|---|---|
-| Chunked prefill, mixed prefill + decode batches | Supported |
-| Prefix caching (resuming from cached latents) | Supported |
-| OpenAI-compatible server, streaming, metrics | Supported, as for Qwen3 ([online-serving.md](online-serving.md)) |
-| bf16 | Used on GPU; fp32 is used in the tests |
-| Tensor parallelism | Implemented (attention heads and expert width are sharded); checked at TP=2 on CPU, only run at TP=1 on a GPU |
-| Expert parallelism | `--enable-expert-parallel`: each rank holds whole experts, as vLLM does without DP; checked at 2 ranks on CPU, not yet run on GPUs |
-| Pipeline parallelism, data parallelism, all-to-all dispatch, expert load balancing (EPLB) | Not supported |
-| Weight or KV-cache quantization | Not supported |
-
-## Running it
-
-The bf16 weights are 31 GB, so you need a GPU with at least 40 GB.
+V2-Lite's bf16 weights are 31 GB, so you need a GPU with at least 40 GB.
 
 ```bash
-uv sync --extra cuda
+uv sync --extra cuda --extra flashmla
 uv run hf download deepseek-ai/DeepSeek-V2-Lite-Chat --local-dir ~/workspace/huggingface/DeepSeek-V2-Lite-Chat
 uv run lean-vllm serve ~/workspace/huggingface/DeepSeek-V2-Lite-Chat
 ```
 
-This runs on `flash_attn_3`. For the fast decode path, add the `flashmla` extra,
-on Linux x86_64 with `nvcc` 12.9 or newer:
+The `flashmla` extra builds FlashMLA from source (Linux x86_64, `nvcc` 12.9+).
+It pins the commit vLLM builds; don't use upstream `main`, which dropped
+Hopper. Without it, MLA layers run on `flash_attn_3`, which has no full decode
+graphs.
 
-```bash
-uv sync --extra cuda --extra flashmla
-```
+`--tensor-parallel-size N` shards attention heads and expert weights. Add
+`--enable-expert-parallel` to place whole experts on each GPU instead. Both
+are tested on CPU only. Pipeline parallelism, data parallelism and
+quantization are not supported.
 
-FlashMLA has no wheel, and `flash-mla` on PyPI is an empty placeholder, so this
-builds it from source. `pyproject.toml` pins the commit of vLLM's fork that vLLM
-builds; do not swap in upstream `main`, which removed Hopper on 2026-09-30.
+On one H100, median TPOT with no queueing is 4.7 ms against vLLM 0.26.0's
+4.3 ms. Under load, goodput is within 1.1% of vLLM's up to load 48, and peaks
+at 32.0 requests/s against vLLM's 31.1
+([17 October report](benchmark-2026-10-17-DeepSeek-V2-Lite.md)).
 
-The backend targets the interface where `get_mla_metadata()` takes no arguments
-and returns a `FlashMLASchedMeta`.
+## MLA
 
-## What has been verified
+Each token caches a 512-dim compressed KV plus a 64-dim RoPE key per layer: 576
+values, against 16 heads × (192 + 128) = 5,120 for a standard KV cache in
+V2-Lite. `MLAAttention` (`layers/attention.py`) owns this layout.
 
-| Check | Where | Result |
-|---|---|---|
-| Logits match transformers: whole prompts, chunked and resumed prefill, decode, mixed batches, chunked context | CPU, fp32, tiny random checkpoints | Pass |
-| Greedy `LLM.generate` matches transformers `generate` token for token | CPU, tiny checkpoint with V2-Lite's tokenizer | Pass |
-| Triton MoE kernel matches `grouped_mm` in bf16 | H100 | Pass |
-| Real V2-Lite-Chat weights served under load, both graph modes, FlashMLA decode in the full graph | H100 | Ran; see the benchmark below |
-| FlashMLA decode against the torch reference | H100 | Not yet recorded |
-| Mixed FlashMLA steps against a reference | H100 | Not yet recorded |
-| Real-weight logits and greedy output against vLLM | H100 | Not yet recorded |
+- **Prefill** expands the latents into per-head keys and values with
+  `kv_b_proj` and runs standard attention. Cached context is expanded in chunks
+  and merged by log-sum-exp, as in vLLM, to bound memory.
+- **Decode** skips the expansion. Since `qᵀ(W_UK c) = (W_UKᵀ q)ᵀ c`, each query is
+  projected into latent space and attends the cached latents directly, as one
+  shared key head; `W_UV` is applied after attention. `flashmla` and `torch`
+  implement this as `mla_decode`.
+- **Mixed batches** are split: decode rows use `mla_decode`, the rest expand.
 
-The tests are in `tests/test_deepseek_v2.py`, `tests/test_fused_moe.py` and
-`tests/test_attention_backends.py` (`test_varlen_with_lse`, `test_mla_decode`).
-They run on a laptop, and the GPU cases run only where their GPU and kernels are present. The
-tiny checkpoints cover three configs: V2-Lite's shape, one with `q_lora_rank`,
-and one with group-limited routing.
+## MoE
 
-## Performance
+`FusedMoE` (`layers/moe.py`) stacks the routed experts into two weight tensors
+and runs them as grouped GEMMs: a Triton kernel on CUDA (`layers/fused_moe.py`,
+after vLLM's fused MoE) and `F.grouped_mm` elsewhere. Set
+`LEAN_VLLM_MOE_BACKEND=triton|torch` to force one.
 
-The [17 October report](benchmark-2026-10-17-DeepSeek-V2-Lite.md) compares V2-Lite-Chat against
-vLLM 0.26.0 on one H100. With no queueing, lean-vLLM's median time per output
-token is 4.7 ms against vLLM's 4.3 ms. Under load the two match: goodput is
-within 1.1% of vLLM's up to load 48, and lean-vLLM reaches 32.0 requests/s at
-load 80 against vLLM's 31.1. Large prefill steps run compiled but outside
-graphs, at about 41 ms each and 30–46% of step time past load 48.
-
-## How it works
-
-### MLA: the cache holds latents
-
-Each token caches `kv_lora_rank + qk_rope_head_dim` values per layer: the
-normalized compressed KV plus the shared rope key, with rope already applied.
-For V2-Lite that is 576 values, against the 16 × (192 + 128) = 5,120 a plain
-KV cache would need, or about 31 KB per token in bf16 across 27 layers.
-
-With `q_lora_rank` set (not V2-Lite), `q_a_proj` and `kv_a_proj_with_mqa` both
-read the hidden states, so they load into one `fused_qkv_a_proj` and run as one
-GEMM, as in vLLM.
-
-`MLAAttention` (`layers/attention.py`) owns this layout. The runner asks each
-layer for its `kv_cache_shape` rather than reading head counts off the config.
-
-**Prefill** expands latents back into per-head keys and values with
-`kv_b_proj`, then attends them with an ordinary kernel:
-
-1. The step's new tokens attend each other causally.
-2. If a row resumes from cached context, that context is read in chunks of at
-   most `max_num_batched_tokens` keys, expanded and attended. Each chunk's
-   output is merged into the context's running result by log-sum-exp, and that
-   with the new tokens' straight into the layer's output, as in vLLM's chunked
-   context. On CUDA each merge is one Triton launch, vLLM's
-   `merge_attn_states`. This bounds memory, but the context is re-expanded in
-   every layer.
-
-Values are 128 wide and keys 192. FA3 on Hopper takes them as they are, as
-vLLM's MLA prefill does there, and so does `torch`, so values are never
-padded. vLLM's `_pad_v` zero-pads them to 192 only for FA2,
-which lean-vllm does not have.
-
-**Decode** skips the expansion. Since `q^T (W_UK c) = (W_UK^T q)^T c`, each head's
-query is projected into latent space and attends the cached latents directly
-as one shared key head. The value projection is applied after attention. vLLM
-does the same with `W_UK_T` and `W_UV`. Both engines build them once the
-weights load (`process_weights_after_loading`); here they are views of
-`kv_b_proj`'s weight, whose strides `bmm` takes without a copy. `flashmla` and `torch` implement this
-as `mla_decode`. On `flash_attn_3`, decode rows are expanded like prefill.
-
-**Mixed batches** split into decode rows, which use `mla_decode`, and the rest,
-which expand. The runner puts one-query rows first, so the split is a slice, as
-in vLLM's MLA backends; a one-token prompt chunk decodes too, which attention
-cannot tell apart. With MTP drafts, rows verifying 1 + k tokens decode too, k
-up to `num_speculative_tokens`, as vLLM raises `reorder_batch_threshold` by the
-drafts. Like vLLM's FlashMLA, one call takes one query length, so the commonest
-length goes first and decodes; a row of another length expands. The split and
-the chunk plan are computed once per step and reused by every layer.
-
-### MoE
-
-`FusedMoE` (`layers/moe.py`) stacks the routed experts into one `gate_up_proj`
-of shape `[E, 2I, H]` and one `down_proj` of shape `[E, H, I]`. Routing follows
-vLLM's `grouped_topk`: softmax scores with `greedy` or `group_limited_greedy`
-selection, or V3's `noaux_tc` (sigmoid scores, picks steered by a correction
-bias), then `norm_topk_prob` and `routed_scaling_factor`. Shared experts
-load into the dense gated MLP, but `FusedMoE` runs them, in the same op as the
-routed experts. Their output is added before the all-reduce, so under TP a layer
-reduces once rather than twice, as vLLM's `SharedFusedMoE` does. A step of at
-most 256 tokens (`LEAN_VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD`; 0 turns it
-off) runs them on a side CUDA stream beside the routed experts, as in vLLM, so
-a decode step's small GEMMs share the GPU. The side stream forks from and joins
-the current one, so full decode graphs capture it.
-
-Both expert paths sort token-expert pairs by expert without a host sync. On
-CUDA, the Triton kernel in `layers/fused_moe.py` pads each expert's rows to
-whole blocks, so a block reads one expert's weights, as vLLM's fused MoE does.
-Elsewhere, two `F.grouped_mm` calls do the same work. That path is the
-reference the kernel is tested against.
-
-The glue around the two GEMMs is fused as vLLM's is, because a decode graph
-replays it in every MoE layer. Routing is one launch after the fp32 gate
-(vLLM's `topk_softmax`, extended to group-limited routing). Blocking the pairs
-takes three launches in place of `align_blocks`' twenty or so torch ops (vLLM's
-`moe_align_block_size`), with no atomics, so a run keeps its pairs in order.
-SiLU-and-mul is one launch. Each kernel is tested against the torch code it
-replaces.
+- Routing follows vLLM's `grouped_topk`: softmax with greedy or group-limited
+  selection for V2, sigmoid with a correction bias (`noaux_tc`) for V3.
+- Shared experts run in the same op, on a side CUDA stream for steps of up to
+  256 tokens. Their output is added before the tensor-parallel all-reduce, so
+  each layer reduces once.
+- Routing, block alignment and SiLU-and-mul are fused into a few Triton
+  launches, and nothing syncs with the host, so the MoE fits inside CUDA
+  graphs.
 
 ### Tuning the MoE kernel
 
-As in vLLM, tile sizes are tuned offline, not at runtime. For each batch size,
-`benchmarks/tune_moe.py --tune` times vLLM's 1,920-config search space
-(`BLOCK_SIZE_M/N/K`, `GROUP_SIZE_M`, warps, stages) on random routing, each
-config as 10 calls in one CUDA graph, and keeps the fastest. It writes
-`E={experts},N={intermediate size},device_name={GPU}.json`, with the shape as
-one rank holds it under `--tp-size` and `--enable-expert-parallel`.
+As in vLLM, the Triton tile sizes are tuned offline for each batch size:
 
 ```bash
 uv run python benchmarks/tune_moe.py --model ~/workspace/huggingface/DeepSeek-V2-Lite-Chat --tune
-uv run python benchmarks/tune_moe.py --model ~/workspace/huggingface/DeepSeek-V2-Lite-Chat    # time what the runtime picks
 ```
 
+This writes `E={experts},N={intermediate size},device_name={GPU}.json`. Pass
+`--tp-size` and `--enable-expert-parallel` to tune the shape one rank holds.
 At runtime the layer looks in `$LEAN_VLLM_TUNED_CONFIG_FOLDER`, then in
-`lean_vllm/layers/moe_configs/`, and uses the entry for the nearest batch size
-in tokens. With no file it logs a warning and falls back to vLLM's bf16
-defaults. File names and keys are vLLM's, so a file vLLM's tuner wrote works
-here too.
-
-No tuned file ships yet. vLLM ships none for V2-Lite on an H100 either
-(`E=64,N=1408` has only a B200 file).
-
-`GROUP_SIZE_M` orders the launch as vLLM's kernel does: that many row blocks
-take each column tile in turn, so they read the same weight tile while it is
-in L2.
+`lean_vllm/layers/moe_configs/`, and otherwise uses vLLM's defaults with a
+warning. Files from vLLM's tuner work unchanged. No tuned file ships yet for
+V2-Lite on an H100, and vLLM ships none either.
 
 ### Expert parallelism
 
-`--enable-expert-parallel` with `--tensor-parallel-size N` follows vLLM with
-no data parallelism: the expert-parallel group is the TP group. Attention, the
-dense layers and the shared experts stay tensor-parallel. The routed experts
-are not sliced; each rank holds a contiguous run of whole experts, vLLM's
-`linear` placement, with the first ranks taking one extra when N does not divide
-the expert count.
+`--enable-expert-parallel` follows vLLM without data parallelism: the
+expert-parallel group is the tensor-parallel group. Attention, dense layers and
+shared experts stay tensor-parallel. Each rank holds a contiguous range of
+whole experts instead of a slice of every expert.
 
-Every rank still sees every token and routes it with the replicated gate.
-`expert_map` takes a global expert id to the rank's local one, or -1. Pairs are
-blocked by global id, as in vLLM's `moe_align_block_size`, and a block whose
-expert is -1 writes zeros. The ranks' partial sums meet in the all-reduce that
-TP already does, so communication is unchanged; what changes is that each rank
-runs full-width GEMMs for 1/N of the experts instead of 1/N-width GEMMs for all
-of them. Without data parallelism there are no other ranks' tokens to exchange,
-so vLLM's all-to-all backends do not apply.
+Every rank still routes every token. Experts a rank doesn't hold contribute
+zero, and the existing all-reduce sums the results. Communication is
+unchanged; each rank runs full-width GEMMs for 1/N of the experts instead of
+1/N-width GEMMs for all of them.
 
-### YaRN
+## YaRN
 
-`layers/rotary_embedding.py` computes YaRN's frequencies and cos/sin scaling.
-The attention layer also multiplies the softmax scale by
-`yarn_get_mscale(factor, mscale_all_dim)²`, about 1.59 for V2-Lite. DeepSeek
-rotates adjacent pairs (GPT-J style), so its rope uses `is_neox_style=False`.
+`layers/rotary_embedding.py` computes YaRN's frequencies and scaling. The
+softmax scale is multiplied by `mscale²` (about 1.59 for V2-Lite). DeepSeek
+rotates adjacent pairs (GPT-J style), not halves.
 
-### CUDA graphs
+## CUDA graphs
 
-- **Full graphs** capture the whole decode step, attention included. That needs
-  a decode with no host-side planning or expansion, which only `flashmla`
-  offers. FlashMLA builds its schedule on the GPU from the context lengths, so
-  one graph captured at `max_model_len` serves any shorter lengths. On other
-  backends the runner falls back to piecewise. With MTP drafts, the graphs
-  hold rows of 1 + k queries, so a step whose rows all verify their drafts
-  replays one, as vLLM's uniform decode; a step of one-query rows goes
-  piecewise.
-- **Piecewise graphs** capture everything around attention, and attention runs
-  eager between the pieces. The MoE sits inside a piece, so the Triton path
-  sizes its blocks from the batch shape rather than the routing, and never
-  reads a count back to the host. It is an opaque op to `torch.compile`, as in
-  vLLM, so the trace does not fix its launch to one batch size.
-
-## Next steps
-
-1. Record the missing correctness checks on an H100: FlashMLA decode against
-   the torch reference, mixed FlashMLA steps, and real-weight logits and greedy
-   output against a pinned vLLM version.
-2. Measure prefill, pure decode, mixed traffic and peak memory separately, and
-   the end-to-end gain of latent decode in mixed batches.
-3. Profile and optimize: prefill cost, routing, latent projections and context
-   gathering. Tune the Triton MoE on an H100 and ship the file.
-4. Add features when a workload needs them: quantization, pipeline parallelism, and data parallelism with all-to-all
-   expert dispatch.
-
-Upstream references, tracking vLLM `main`:
-[DeepSeek model and MoE](https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/models/deepseek_v2.py),
-[MLA wrapper](https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/mla.py),
-[MLA execution](https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/attention/mla_attention.py).
+FlashMLA builds its decode schedule on the GPU, so a full graph captures the
+whole decode step, attention included. On other backends, decode falls back to
+piecewise graphs. The MoE op runs inside a piece: it sizes its launch from the
+batch shape rather than the routing, so it never reads a count back to the
+host.
