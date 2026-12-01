@@ -58,8 +58,8 @@ class Metrics:
             "lean_vllm:decode_tokens_total", "Decode tokens run through the model, drafts included."
         )
 
-        self.prefix_cache_queries = counter("lean_vllm:prefix_cache_queries_total", "Blocks looked up at admission.")
-        self.prefix_cache_hits = counter("lean_vllm:prefix_cache_hits_total", "Blocks the prefix cache supplied.")
+        self.prefix_cache_queries = counter("lean_vllm:prefix_cache_queries_total", "Tokens looked up at admission.")
+        self.prefix_cache_hits = counter("lean_vllm:prefix_cache_hits_total", "Tokens the prefix cache supplied.")
 
         self.steps = counter("lean_vllm:num_steps_total", "Forward passes.")
         self.graph_steps = counter("lean_vllm:num_graph_steps_total", "Forward passes replayed from a CUDA graph.")
@@ -134,8 +134,8 @@ class Metrics:
                 self.prefill_tokens.inc(output.num_prefill_tokens)
                 self.decode_tokens.inc(output.num_decode_tokens)
             self.preemptions.inc(len(output.preempted))
-            self.prefix_cache_queries.inc(output.num_queried_blocks)
-            self.prefix_cache_hits.inc(output.num_cached_blocks)
+            self.prefix_cache_queries.inc(output.num_queried_tokens)
+            self.prefix_cache_hits.inc(output.num_cached_tokens)
             self.running.set(len(scheduler.running))
             self.waiting.set(len(scheduler.waiting) + len(scheduler.recving))  # KV loads count as waiting
             self.kv_usage.set(scheduler.block_manager.usage)

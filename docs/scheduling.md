@@ -21,7 +21,7 @@ Code: `engine/scheduler.py`, `engine/policy.py`, `engine/block_manager.py` and
 | `--enable-prefix-caching` | on | Reuse the KV cache of shared prompt prefixes |
 | `--prefix-caching-hash-algo` | `sha256` | Or `xxhash` |
 | `--kvcache-block-size` | 16 | Tokens per KV-cache block |
-| `--num-kvcache-blocks` | profiled | Fix the KV-cache size, e.g. to compare runs |
+| `--num-kvcache-blocks` | auto, from `--gpu-memory-utilization` | Fix the KV-cache size, e.g. to compare runs |
 
 The same options are keyword arguments of the offline `LLM(...)`.
 
@@ -89,8 +89,9 @@ computed and discarded. Requests that end at `max_tokens` don't pay this.
 
 Three things keep it correct:
 
-- Sampled tokens are copied to pinned host memory on a separate CUDA stream,
-  so waiting for step k-1 doesn't wait for step k.
+- The GPU can start step k while a separate CUDA stream copies the sampled
+  tokens from step k-1 into pinned CPU memory. As soon as the copy finishes,
+  the CPU can read those tokens, even if the GPU is still running step k.
 - All other GPU work runs on one stream, so step k always sees step k-1's KV
   writes.
 - Under tensor parallelism, every rank samples with the same seed, so no rank

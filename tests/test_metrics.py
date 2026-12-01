@@ -107,15 +107,24 @@ class TestEngineRecording:
             engine.step()
         assert total(engine.metrics.preemptions) > 0
 
-    def test_the_prefix_cache_hit_rate_counts_blocks(self, make_engine):
+    def test_the_prefix_cache_hit_rate_counts_tokens(self, make_engine):
         engine = make_engine()
         engine.add(prompt(16), FOREVER)
         engine.step()
         engine.add(prompt(16), FOREVER)  # same prompt, so one full block hits
         engine.step()
         metrics = engine.metrics
-        assert total(metrics.prefix_cache_queries) == 4  # two blocks each
-        assert total(metrics.prefix_cache_hits) == 1  # the trailing block is never a candidate
+        assert total(metrics.prefix_cache_queries) == 32  # 16 tokens each
+        assert total(metrics.prefix_cache_hits) == 8  # the trailing block is never a candidate
+
+    def test_the_prefix_cache_skips_resumed_requests(self, make_engine):
+        engine = make_engine(num_kvcache_blocks=3, kvcache_block_size=8, max_num_seqs=2)
+        params = SamplingParams(max_tokens=12, ignore_eos=True)
+        engine.add(prompt(8), params)
+        engine.add(prompt(8, 100), params)
+        engine.run_to_completion()
+        assert total(engine.metrics.preemptions) > 0
+        assert total(engine.metrics.prefix_cache_queries) == 16  # first admissions only
 
     def test_admitted_requests_are_counted(self, make_engine):
         engine = make_engine()

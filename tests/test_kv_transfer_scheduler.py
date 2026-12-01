@@ -208,7 +208,7 @@ class TestPrefillSide:
         engine.step()
         engine.add(PROMPT, SamplingParams(max_tokens=1), "again")
         engine.step()
-        assert engine.last_output.num_cached_blocks == 2
+        assert engine.last_output.num_cached_tokens == 2 * engine.scheduler.block_size
 
     def test_a_prefill_that_stops_on_a_stop_token_hands_over_too(self, make_disagg_engine):
         """A stop token hands over as max_tokens does; the decode instance samples its own first token."""

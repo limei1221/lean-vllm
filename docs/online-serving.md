@@ -36,8 +36,6 @@ The model id is the model folder name unless you set `--served-model-name`.
 | `GET /health` | 200, or 503 once the engine has died |
 | `GET /metrics` | Prometheus metrics |
 
-Set `"stream": true` to stream over Server-Sent Events. No API key is checked.
-
 Supported request parameters: `max_tokens` (default 64), `temperature`,
 `top_p`, `top_k`, `stop`, `stream` and `stream_options.include_usage`. Extra
 parameters, as in vLLM:
@@ -45,6 +43,8 @@ parameters, as in vLLM:
 - `ignore_eos`: always generate `max_tokens` tokens.
 - `priority`: lower runs first, with `--scheduling-policy priority`.
 - `kv_transfer_params`: used by [disaggregated prefill](disaggregated-prefill.md).
+
+Set `"stream": true` to stream over Server-Sent Events. No API key is checked.
 
 Other parameters, such as `n > 1`, `logprobs`, `seed`, penalties or `tools`,
 return a 400 rather than being silently ignored. No-op values such as
@@ -89,8 +89,8 @@ AsyncMPClient   ----- ZMQ ----->       ModelRunner
 
 As in vLLM, the engine runs in its own process (`engine/core.py`). The API
 server tokenizes, detokenizes and streams; the engine schedules and runs
-steps and returns token ids. The two processes don't share a Python GIL, so
-streaming never slows down the engine loop.
+steps and returns token ids. The two processes don't share a Python GIL
+(Global Interpreter Lock), so streaming doesn't block the engine loop.
 
 New requests and aborts reach the engine between steps. If the engine
 crashes, all pending requests fail, `/health` returns 503, and the server
@@ -109,8 +109,7 @@ overload shows up as higher latency, not rejected requests.
 - histograms of TTFT, TPOT, queue time and end-to-end latency;
 - speculative decoding and KV transfer counters, when enabled.
 
-Prefix-cache counters count blocks, where vLLM's count tokens. For GPU
-utilization, divide `model_busy_seconds_total` by wall-clock time;
+For GPU utilization, divide `model_busy_seconds_total` by wall-clock time;
 `nvidia-smi` reads higher because it counts any running kernel as busy.
 
 ## Benchmarks
