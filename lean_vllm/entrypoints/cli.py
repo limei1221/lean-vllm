@@ -30,7 +30,7 @@ def main(argv: list[str] | None = None):
     serve.add_argument("model", help="path to a local model directory")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8000)
-    serve.add_argument("--served-model-name", default=None, help="the id reported by /v1/models")
+    serve.add_argument("--served-model-name", default=None, help="the id reported by /v1/models (default: the model folder name)")
     serve.add_argument("--log-level", default="info")
     add_engine_args(serve)
     proxy = subparsers.add_parser("proxy", help="split each request between prefill and decode servers")

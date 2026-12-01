@@ -78,12 +78,12 @@ place, and the sampling features refused above.
 
 ```bash
 uv sync --extra serve
-uv run lean-vllm serve ~/workspace/huggingface/Qwen3-8B --port 8000 --served-model-name qwen
+uv run lean-vllm serve ~/workspace/huggingface/Qwen3-8B --port 8000
 ```
 
 `--served-model-name` is the id the server answers to. Without it, the id is
-the model path. Every `Config` field is a flag, and `lean-vllm serve --help`
-lists them.
+the model folder name (`Qwen3-8B` here). Every `Config` field is a flag, and
+`lean-vllm serve --help` lists them.
 
 Any OpenAI client works:
 
@@ -92,7 +92,7 @@ from openai import OpenAI
 
 client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="unused")
 completion = client.chat.completions.create(
-    model="qwen",
+    model="Qwen3-8B",
     messages=[{"role": "user", "content": "introduce yourself"}],
     max_tokens=256,
 )
@@ -138,8 +138,7 @@ on one H100:
 - At the plateau lean-vLLM reaches 25.52–25.58 requests/s against vLLM's
   25.68–26.02.
 - Async scheduling adds 2.3–7.4% goodput under load.
-- Both engines now capture the same graph sizes and compile the large prefill
-  steps the same way. Offline, lean-vLLM's step is 17% longer than vLLM's,
+- Offline, lean-vLLM's step is 17% longer than vLLM's,
   mostly in kernel time.
 
 DeepSeek-V2-Lite has its own [17 October report](benchmark-2026-10-17-DeepSeek-V2-Lite.md).
@@ -160,10 +159,10 @@ DeepSeek-V2-Lite has its own [17 October report](benchmark-2026-10-17-DeepSeek-V
 As in vLLM, the engine runs in a process of its own (`engine/core.py`), and the
 server talks to it over two ZMQ sockets (`engine/core_client.py`). `AsyncLLM`
 (`engine/async_llm.py`) owns every request's stream and detokenizer, in an
-`OutputProcessor`; the client under it only moves requests and outputs. The server's
-event loop and the step loop then each hold their own GIL, so streaming many
-responses does not slow down a step's Python dispatch. The core sends token ids,
-and the server turns them into text.
+`OutputProcessor`; the client under it only moves requests and outputs. Each
+process has its own global interpreter lock (GIL), so the engine can run the
+Python code for the next step while the server streams responses. The core
+sends token ids, and the server turns them into text.
 
 The core takes every queued request, runs one step, sends that step's outputs,
 and repeats; when it has nothing to run it blocks on its socket. New requests
@@ -277,11 +276,11 @@ of blocks before it. A request whose leading blocks are already cached reuses
 them and prefills only the rest.
 
 - Hashes are computed as tokens arrive, never inside a step.
-- The last block is always recomputed, since attention needs at least one query
-  token.
+- The last block is never reused from the cache, so prefill always has at least
+  one token to compute logits from.
 - Freed blocks are evicted deepest first, so shared prefixes outlive their
   suffixes.
-- Caching changes what a request costs, never when it is scheduled.
+- Caching makes a request cheaper but never moves it ahead in the queue.
 
 The hash is `sha256` by default. `xxhash` is faster, but use it only when every
 client is trusted: a collision could serve one tenant another's tokens. Either
@@ -308,10 +307,10 @@ with a reason:
 - `decode`: a decode step no graph covers, run compiled;
 - `enforced`: graphs and compilation are off, so the step ran eager.
 
-For GPU utilization, trust `model_busy_seconds_total` over wall-clock time,
-the share spent inside a forward pass; `bench_serving.py` reports it for the
-run as `model_busy_fraction`. nvidia-smi counts any running kernel as busy, so
-it reads higher.
+For GPU utilization, divide `model_busy_seconds_total` (time spent in engine
+steps that ran sequences) by wall-clock time; `bench_serving.py` reports this
+for the run as `model_busy_fraction`. nvidia-smi counts any running kernel as
+busy, so it reads higher.
 
 ## Benchmarking
 
@@ -323,8 +322,9 @@ uv run python benchmarks/sweep.py --model ~/workspace/huggingface/Qwen3-8B \
 
 `bench_serving.py` sends Poisson arrivals through the OpenAI SDK, so it works
 against vLLM unchanged. `sweep.py` runs it across server configurations,
-starting a fresh server for each run. Only `--dataset prefix` shares prompt
-prefixes, for `--suite prefix`.
+starting a fresh server for each run. Only `--dataset prefix` sends prompts
+that share prefixes, so it is the only dataset where prefix caching gets hits;
+`--suite prefix` uses it.
 
 [benchmark-runbook.md](benchmark-runbook.md) walks through a run on a fresh GPU
 box.

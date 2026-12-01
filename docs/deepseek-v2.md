@@ -66,7 +66,7 @@ The bf16 weights are 31 GB, so you need a GPU with at least 40 GB.
 ```bash
 uv sync --extra cuda
 uv run hf download deepseek-ai/DeepSeek-V2-Lite-Chat --local-dir ~/workspace/huggingface/DeepSeek-V2-Lite-Chat
-uv run lean-vllm serve ~/workspace/huggingface/DeepSeek-V2-Lite-Chat --served-model-name deepseek
+uv run lean-vllm serve ~/workspace/huggingface/DeepSeek-V2-Lite-Chat
 ```
 
 This runs on `flash_attn_3`. For the fast decode path, add the `flashmla` extra,

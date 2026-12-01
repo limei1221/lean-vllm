@@ -38,9 +38,9 @@ one:
 ```bash
 uv sync --extra cuda --extra nixl
 MODEL=~/workspace/huggingface/Qwen3-8B
-CUDA_VISIBLE_DEVICES=0,1 uv run lean-vllm serve $MODEL --port 8100 --served-model-name qwen \
+CUDA_VISIBLE_DEVICES=0,1 uv run lean-vllm serve $MODEL --port 8100 \
     --tensor-parallel-size 2 --kv-transfer-config '{"kv_role": "kv_producer", "kv_port": 14579}'
-CUDA_VISIBLE_DEVICES=2 uv run lean-vllm serve $MODEL --port 8200 --served-model-name qwen \
+CUDA_VISIBLE_DEVICES=2 uv run lean-vllm serve $MODEL --port 8200 \
     --kv-transfer-config '{"kv_role": "kv_consumer"}'
 uv run lean-vllm proxy --prefill http://127.0.0.1:8100 --decode http://127.0.0.1:8200 --port 8000
 ```

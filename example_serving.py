@@ -1,6 +1,6 @@
 """Send the two prompts from example.py over HTTP using the official OpenAI SDK.
 
-uv run lean-vllm serve ~/workspace/huggingface/Qwen3-0.6B --served-model-name qwen
+uv run lean-vllm serve ~/workspace/huggingface/Qwen3-0.6B
 uv run python example_serving.py
 """
 

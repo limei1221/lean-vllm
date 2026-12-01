@@ -318,7 +318,7 @@ def server_run_stats(before: dict | None, after: dict | None, duration: float) -
     tokens, steps = delta("lean_vllm:iteration_tokens_total_sum"), delta("lean_vllm:iteration_tokens_total_count")
     preemptions = delta("lean_vllm:num_preemptions_total")
     return {
-        # Fraction of the run's wall clock in a forward pass; nvidia-smi's figure reads higher.
+        # Fraction of the run's wall clock in engine steps that ran sequences; nvidia-smi's figure reads higher.
         "model_busy_fraction": busy / duration if busy is not None and duration else None,
         "mean_batch_tokens": tokens / steps if tokens is not None and steps else None,
         "preemptions": int(preemptions) if preemptions is not None else None,

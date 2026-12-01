@@ -67,7 +67,7 @@ only on tiny checkpoints, not at full scale; FP8 weights are not supported.
 Serve the same model through the OpenAI-compatible API:
 
 ```bash
-uv run lean-vllm serve ./models/Qwen3-0.6B --served-model-name qwen --port 8000
+uv run lean-vllm serve ./models/Qwen3-0.6B --port 8000
 ```
 
 See the [client example](example_serving.py) and
