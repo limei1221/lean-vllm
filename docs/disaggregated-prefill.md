@@ -7,7 +7,8 @@ prompts then stop stalling other requests' decode steps, and each side can be
 sized and batched for its own phase.
 
 The design follows vLLM V1: a KV connector with a scheduler half and a worker
-half (`KVConnectorBase_V1`), the request flow and `kv_transfer_params` of its
+half (vLLM's `KVConnectorBase_V1`; here `KVConnectorScheduler` and
+`KVConnectorWorker`), the request flow and `kv_transfer_params` of its
 `NixlConnector`, and its `toy_proxy_server.py`. lean-vLLM's `NixlConnector`
 reads blocks GPU to GPU over RDMA with NIXL, as vLLM's does, and lets the two
 sides run different tensor-parallel sizes.
@@ -63,7 +64,7 @@ JSON, as vLLM's flag. Every key is optional.
 | `kv_port` | 14579 | Rank *r* of a producer answers on `kv_port + r` |
 | `engine_id` | random | Names this instance; a consumer refuses blocks from a producer that has restarted since |
 
-`LEAN_VLLM_KV_ABORT_REQUEST_TIMEOUT` (default 480 seconds, as vLLM's
+`LEAN_VLLM_NIXL_ABORT_REQUEST_TIMEOUT` (default 480 seconds, as vLLM's
 `VLLM_NIXL_ABORT_REQUEST_TIMEOUT`) is how long a producer holds blocks that no
 consumer has read before freeing them.
 
@@ -215,7 +216,7 @@ the first handshake with each producer rank, as vLLM's does.
 | Producer unreachable, restarted, or laid out differently | The load fails; the request prefills on the decode instance from its local prefix hits |
 | NIXL refuses a read when it is posted | The load fails, and the consumer notifies that producer rank, which frees its blocks now |
 | A read fails in flight | The load fails once every read of it has ended. Its notification may yet arrive, so the producer frees its blocks at the timeout. The timeout cannot tell a read in flight, which is why it is long |
-| No consumer reads the blocks | The producer frees them after `LEAN_VLLM_KV_ABORT_REQUEST_TIMEOUT` |
+| No consumer reads the blocks | The producer frees them after `LEAN_VLLM_NIXL_ABORT_REQUEST_TIMEOUT` |
 | Prefill stops on a stop token | Handed over as usual, as in vLLM; the decode instance samples its first token itself and may stop there too |
 | Prefill is aborted | No `kv_transfer_params`; the proxy sends the request on as is and the decode instance prefills it |
 

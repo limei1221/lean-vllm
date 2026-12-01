@@ -28,7 +28,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # As vLLM's VLLM_KV_CACHE_LAYOUT.
     "LEAN_VLLM_KV_CACHE_LAYOUT": lambda: os.getenv("LEAN_VLLM_KV_CACHE_LAYOUT", "NHD").upper(),
     # Seconds a prefill instance holds a request's KV blocks for a decode instance to read; as VLLM_NIXL_ABORT_REQUEST_TIMEOUT.
-    "LEAN_VLLM_KV_ABORT_REQUEST_TIMEOUT": lambda: float(os.getenv("LEAN_VLLM_KV_ABORT_REQUEST_TIMEOUT", "480")),
+    "LEAN_VLLM_NIXL_ABORT_REQUEST_TIMEOUT": lambda: float(os.getenv("LEAN_VLLM_NIXL_ABORT_REQUEST_TIMEOUT", "480")),
     # Enables the step-loop profiler, which writes its trace here.
     "LEAN_PROFILE_DIR": lambda: os.getenv("LEAN_PROFILE_DIR") or None,
     # Steps skipped, then steps captured.

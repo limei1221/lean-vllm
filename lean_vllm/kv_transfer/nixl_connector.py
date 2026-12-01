@@ -5,7 +5,7 @@ and returns their location in kv_transfer_params. Each rank registers its KV cac
 serves its agent metadata and cache addresses from a ROUTER socket on kv_port + rank. A consumer rank caches a handshake
 with each producer rank it uses, then issues one-sided READs directly into its own blocks. Reads include completion
 notifications. A producer rank reports a request's blocks ready for release after all expected notifications arrive
-or LEAN_VLLM_KV_ABORT_REQUEST_TIMEOUT expires. The engine frees the blocks once all producer ranks have reported them.
+or LEAN_VLLM_NIXL_ABORT_REQUEST_TIMEOUT expires. The engine frees the blocks once all producer ranks have reported them.
 
 The two sides may use different tensor-parallel sizes. HND caches store each head's tokens contiguously within a block.
 A consumer rank reads only the heads it needs from each producer rank. MLA latents are replicated across ranks, so a
@@ -267,7 +267,7 @@ class NixlConnectorWorker(KVConnectorWorker):
 
     def start_load_kv(self, metadata: KVConnectorMetadata):
         if metadata.reqs_to_send:
-            deadline = monotonic() + envs.LEAN_VLLM_KV_ABORT_REQUEST_TIMEOUT
+            deadline = monotonic() + envs.LEAN_VLLM_NIXL_ABORT_REQUEST_TIMEOUT
             with self._lock:
                 for request_id in metadata.reqs_to_send:
                     self._reqs_to_send[request_id] = deadline
@@ -280,7 +280,7 @@ class NixlConnectorWorker(KVConnectorWorker):
 
     def get_finished(self) -> KVConnectorOutput:
         now = monotonic()
-        timeout = envs.LEAN_VLLM_KV_ABORT_REQUEST_TIMEOUT
+        timeout = envs.LEAN_VLLM_NIXL_ABORT_REQUEST_TIMEOUT
         with self._lock:
             for request_id, deadline in list(self._reqs_to_send.items()):
                 # The producer tracks notifications, not reads in flight; the timeout must allow reads to finish.
