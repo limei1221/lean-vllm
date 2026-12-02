@@ -6,8 +6,9 @@ import torch
 from safetensors import safe_open
 from torch import nn
 
-# Checkpoints store routed experts separately; the model stacks them in gate_up_proj and down_proj.
-EXPERT_WEIGHT = re.compile(r"(.+\.experts)\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight")
+# Checkpoints store routed experts separately; the model stacks them in gate_up_proj and down_proj,
+# and an fp8 checkpoint's block scales in gate_up_proj_scale_inv and down_proj_scale_inv.
+EXPERT_WEIGHT = re.compile(r"(.+\.experts)\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight(_scale_inv)?")
 STACKED_EXPERT_PARAMS = {"gate_proj": "gate_up_proj", "up_proj": "gate_up_proj", "down_proj": "down_proj"}
 
 
@@ -29,8 +30,8 @@ def load_model(model: nn.Module, path: str):
                 if weight_name is None:
                     continue
                 if expert := EXPERT_WEIGHT.fullmatch(weight_name):
-                    prefix, expert_id, proj = expert.groups()
-                    param_name = f"{prefix}.{STACKED_EXPERT_PARAMS[proj]}"
+                    prefix, expert_id, proj, scale = expert.groups()
+                    param_name = f"{prefix}.{STACKED_EXPERT_PARAMS[proj]}{scale or ''}"
                     param = model.get_parameter(param_name)
                     param.weight_loader(param, f.get_tensor(checkpoint_name), (int(expert_id), proj))  # type: ignore[attr-defined]
                     loaded.add(param_name)

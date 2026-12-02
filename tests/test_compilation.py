@@ -11,6 +11,7 @@ from lean_vllm.engine.compilation import Piece, compile_piecewise, mark_dynamic_
 from lean_vllm.engine.model_runner import ModelRunner
 from lean_vllm.engine.sequence import Sequence
 from lean_vllm.layers.attention import register_layers
+from lean_vllm.layers.fp8 import FP8_DTYPE, Fp8Config, set_fp8_config
 from lean_vllm.models import get_model_class
 from lean_vllm.utils.context import reset_context, set_context
 
@@ -56,16 +57,22 @@ def process_group():
     dist.destroy_process_group()
 
 
-@pytest.fixture(params=list(CONFIGS))
+# Each model also with fp8 weights, whose projections are opaque ops inside the pieces.
+@pytest.fixture(params=[*CONFIGS, *(f"{name}-fp8" for name in CONFIGS)])
 def model(request, process_group, monkeypatch):
     torch.manual_seed(0)
     torch._dynamo.reset()  # unguarded entries must not outlive the model they were traced for
-    config = CONFIGS[request.param]
+    config = CONFIGS[request.param.removesuffix("-fp8")]
     monkeypatch.setenv("LEAN_VLLM_ATTENTION_BACKEND", "torch")
-    with torch.inference_mode():
+    fp8 = Fp8Config(8, 8) if request.param.endswith("-fp8") else None
+    with torch.inference_mode(), set_fp8_config(fp8):
         model = get_model_class(config)(config)
         for param in model.parameters():
-            param.normal_(0, 0.1)  # the weights are torch.empty until a checkpoint lands
+            # The weights are torch.empty until a checkpoint lands; fp8 has no normal_.
+            if param.dtype == FP8_DTYPE:
+                param.copy_(torch.randn(param.shape))
+            else:
+                param.normal_(0, 0.1)
     register_layers(model)
     yield model
     torch._dynamo.reset()

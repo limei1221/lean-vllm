@@ -6,6 +6,15 @@ from torch import nn
 from lean_vllm import envs
 from lean_vllm.layers import fused_moe
 from lean_vllm.layers.activation import SiluAndMul
+from lean_vllm.layers.fp8 import (
+    FP8_DTYPE,
+    block_range,
+    cdiv,
+    dequantize_block_fp8,
+    fake_quant_fp8,
+    fp8_linear,
+    get_fp8_config,
+)
 from lean_vllm.layers.linear import divide
 
 silu_and_mul = SiluAndMul()
@@ -20,12 +29,24 @@ def aux_stream() -> torch.cuda.Stream:
     return _aux_stream
 
 
-def shared_mlp(x: torch.Tensor, gate_up: torch.Tensor, down: torch.Tensor, act_fn) -> torch.Tensor:
-    """Run the shared experts as one gated MLP.
+def shared_mlp(
+    x: torch.Tensor,
+    gate_up: torch.Tensor,
+    down: torch.Tensor,
+    act_fn,
+    gate_up_scale: torch.Tensor | None = None,
+    down_scale: torch.Tensor | None = None,
+    block_shape: list[int] | None = None,
+) -> torch.Tensor:
+    """Run the shared experts as one gated MLP, with fp8 weights when scales are given.
 
     With tensor-parallel weights, the output is a partial sum, reduced together with the routed experts' output.
     """
-    return F.linear(act_fn(F.linear(x, gate_up)), down)
+
+    def linear(x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor | None) -> torch.Tensor:
+        return F.linear(x, weight) if scale is None else fp8_linear(x, weight, scale, *block_shape)  # type: ignore[misc]
+
+    return linear(act_fn(linear(x, gate_up, gate_up_scale)), down, down_scale)
 
 
 def determine_expert_map(ep_size: int, ep_rank: int, num_experts: int) -> tuple[int, torch.Tensor | None]:
@@ -51,9 +72,14 @@ def torch_experts(
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
     expert_map: torch.Tensor | None = None,
+    quant_group: int = 0,
 ) -> torch.Tensor:
-    """Group token-expert pairs for two matrix multiplies, then sum their weighted outputs for each token."""
+    """Group token-expert pairs for two matrix multiplies, then sum their weighted outputs for each token.
+
+    A nonzero quant_group rounds each multiply's input through fp8 in groups of that size, as the fp8 kernel does.
+    """
     num_experts, top_k = gate_up_proj.size(0), topk_ids.size(1)
+    quant = (lambda a: fake_quant_fp8(a, quant_group)) if quant_group else (lambda a: a)
     if expert_map is not None:
         # Map other ranks' experts to num_experts so their rows sort after all local experts' rows.
         topk_ids = expert_map[topk_ids]
@@ -63,8 +89,8 @@ def torch_experts(
     # End of each expert's rows; searchsorted, unlike bincount, does not sync.
     experts = torch.arange(num_experts, device=x.device, dtype=expert_ids.dtype)
     offsets = torch.searchsorted(expert_ids, experts, right=True).to(torch.int32)
-    h = F.grouped_mm(x[token_ids], gate_up_proj.transpose(1, 2), offs=offsets)
-    h = F.grouped_mm(silu_and_mul(h), down_proj.transpose(1, 2), offs=offsets)
+    h = F.grouped_mm(quant(x)[token_ids], gate_up_proj.transpose(1, 2), offs=offsets)
+    h = F.grouped_mm(quant(silu_and_mul(h)), down_proj.transpose(1, 2), offs=offsets)
     h = h * topk_weights.flatten()[order].unsqueeze(1).to(h.dtype)
     if expert_map is not None:
         # grouped_mm leaves rows past the last offset undefined.
@@ -157,12 +183,26 @@ def moe_experts(
     expert_map: torch.Tensor | None,
     shared_gate_up: torch.Tensor | None = None,
     shared_down: torch.Tensor | None = None,
+    gate_up_scale: torch.Tensor | None = None,
+    down_scale: torch.Tensor | None = None,
+    shared_gate_up_scale: torch.Tensor | None = None,
+    shared_down_scale: torch.Tensor | None = None,
+    block_shape: list[int] | None = None,
 ) -> torch.Tensor:
-    """Run the routed experts and add the shared experts' output when their weights are provided."""
+    """Run the routed experts and add the shared experts' output when their weights are provided.
+
+    With block_shape, every weight is fp8 with block scales.
+    """
+    shared_scales = (shared_gate_up_scale, shared_down_scale, block_shape)
     if not fused_moe.use_triton(x):
-        out = torch_experts(x, gate_up_proj, down_proj, topk_weights, topk_ids, expert_map)
+        quant_group = 0
+        if block_shape is not None:  # dequantize the weights; torch_experts rounds the activations
+            block_n, quant_group = block_shape
+            gate_up_proj = dequantize_block_fp8(gate_up_proj, gate_up_scale, block_n, quant_group, x.dtype)  # type: ignore[arg-type]
+            down_proj = dequantize_block_fp8(down_proj, down_scale, block_n, quant_group, x.dtype)  # type: ignore[arg-type]
+        out = torch_experts(x, gate_up_proj, down_proj, topk_weights, topk_ids, expert_map, quant_group)
         if shared_gate_up is not None and shared_down is not None:
-            out = out + shared_mlp(x, shared_gate_up, shared_down, silu_and_mul)
+            out = out + shared_mlp(x, shared_gate_up, shared_down, silu_and_mul, *shared_scales)
         return out
     has_shared = shared_gate_up is not None
     # Small batches may leave GPU capacity for shared experts to run alongside routed experts on another stream.
@@ -172,14 +212,23 @@ def moe_experts(
         stream.wait_stream(current)
         # No record_stream needed: the current stream waits on this one before x or shared can be freed.
         with torch.cuda.stream(stream):
-            shared = shared_mlp(x, shared_gate_up, shared_down, fused_moe.silu_and_mul)  # type: ignore[arg-type]
+            shared = shared_mlp(x, shared_gate_up, shared_down, fused_moe.silu_and_mul, *shared_scales)  # type: ignore[arg-type]
     out = fused_moe.fused_experts(
-        x, gate_up_proj, down_proj, topk_weights, topk_ids, fused_moe.silu_and_mul, expert_map
+        x,
+        gate_up_proj,
+        down_proj,
+        topk_weights,
+        topk_ids,
+        fused_moe.silu_and_mul,
+        expert_map,
+        gate_up_scale=gate_up_scale,
+        down_scale=down_scale,
+        block_shape=block_shape,
     )
     if overlap:
         current.wait_stream(stream)
     elif has_shared:
-        shared = shared_mlp(x, shared_gate_up, shared_down, fused_moe.silu_and_mul)  # type: ignore[arg-type]
+        shared = shared_mlp(x, shared_gate_up, shared_down, fused_moe.silu_and_mul, *shared_scales)  # type: ignore[arg-type]
     if has_shared:
         out += shared
     return out
@@ -195,6 +244,11 @@ def _(
     expert_map: torch.Tensor | None,
     shared_gate_up: torch.Tensor | None = None,
     shared_down: torch.Tensor | None = None,
+    gate_up_scale: torch.Tensor | None = None,
+    down_scale: torch.Tensor | None = None,
+    shared_gate_up_scale: torch.Tensor | None = None,
+    shared_down_scale: torch.Tensor | None = None,
+    block_shape: list[int] | None = None,
 ) -> torch.Tensor:
     return torch.empty_like(x)
 
@@ -225,8 +279,27 @@ class FusedMoE(nn.Module):
         self.intermediate_size = divide(intermediate_size, self.tp_size)
         self.local_num_experts, expert_map = determine_expert_map(self.ep_size, self.ep_rank, num_experts)
         self.local_expert_ids = expert_map.tolist() if expert_map is not None else None  # global-to-local map
-        self.gate_up_proj = nn.Parameter(torch.empty(self.local_num_experts, 2 * self.intermediate_size, hidden_size))
-        self.down_proj = nn.Parameter(torch.empty(self.local_num_experts, hidden_size, self.intermediate_size))
+        gate_up_shape = (self.local_num_experts, 2 * self.intermediate_size, hidden_size)
+        down_shape = (self.local_num_experts, hidden_size, self.intermediate_size)
+        self.fp8 = get_fp8_config()
+        if self.fp8 is None:
+            self.gate_up_proj = nn.Parameter(torch.empty(gate_up_shape))
+            self.down_proj = nn.Parameter(torch.empty(down_shape))
+        else:
+            self.gate_up_proj = nn.Parameter(torch.empty(gate_up_shape, dtype=FP8_DTYPE), requires_grad=False)
+            self.down_proj = nn.Parameter(torch.empty(down_shape, dtype=FP8_DTYPE), requires_grad=False)
+            # One fp32 scale per block_n x block_k tile of each expert, loaded from the experts' weight_scale_inv.
+            blocks = (self.fp8.block_n, self.fp8.block_k)
+            self.gate_up_proj_scale_inv = nn.Parameter(
+                torch.empty(self.local_num_experts, *map(cdiv, gate_up_shape[1:], blocks), dtype=torch.float32),
+                requires_grad=False,
+            )
+            self.down_proj_scale_inv = nn.Parameter(
+                torch.empty(self.local_num_experts, *map(cdiv, down_shape[1:], blocks), dtype=torch.float32),
+                requires_grad=False,
+            )
+            self.gate_up_proj_scale_inv.weight_loader = self.weight_loader  # type: ignore[attr-defined]
+            self.down_proj_scale_inv.weight_loader = self.weight_loader  # type: ignore[attr-defined]
         self.gate_up_proj.weight_loader = self.weight_loader  # type: ignore[attr-defined]
         self.down_proj.weight_loader = self.weight_loader  # type: ignore[attr-defined]
         if expert_map is not None:
@@ -239,12 +312,17 @@ class FusedMoE(nn.Module):
             expert_id = self.local_expert_ids[expert_id]
             if expert_id == -1:  # another rank's expert
                 return
+        # A scale holds one entry per block_n x block_k tile, so map weight indices to whole blocks.
+        block_n, block_k = (1, 1)
+        if self.fp8 is not None and param is not self.gate_up_proj and param is not self.down_proj:
+            block_n, block_k = self.fp8.block_n, self.fp8.block_k
+        size = self.intermediate_size
         if proj == "down_proj":
-            param.data[expert_id].copy_(loaded_weight.chunk(self.tp_size, 1)[self.tp_rank])
+            param.data[expert_id].copy_(loaded_weight.narrow(1, *block_range(self.tp_rank * size, size, block_k)))
             return
-        offset = 0 if proj == "gate_proj" else self.intermediate_size
-        shard = loaded_weight.chunk(self.tp_size, 0)[self.tp_rank]
-        param.data[expert_id].narrow(0, offset, self.intermediate_size).copy_(shard)
+        offset = 0 if proj == "gate_proj" else size
+        shard = loaded_weight.narrow(0, *block_range(self.tp_rank * size, size, block_n))
+        param.data[expert_id].narrow(0, *block_range(offset, size, block_n)).copy_(shard)
 
     def forward(
         self,
@@ -253,10 +331,30 @@ class FusedMoE(nn.Module):
         topk_ids: torch.Tensor,
         shared_gate_up: torch.Tensor | None = None,
         shared_down: torch.Tensor | None = None,
+        shared_gate_up_scale: torch.Tensor | None = None,
+        shared_down_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Add any shared-expert output before reducing the combined output across ranks, if needed."""
+        fp8: tuple = ()
+        if self.fp8 is not None:
+            block_shape = [self.fp8.block_n, self.fp8.block_k]
+            fp8 = (
+                self.gate_up_proj_scale_inv,
+                self.down_proj_scale_inv,
+                shared_gate_up_scale,
+                shared_down_scale,
+                block_shape,
+            )
         out = torch.ops.lean_vllm.moe_experts(
-            x, self.gate_up_proj, self.down_proj, topk_weights, topk_ids, self.expert_map, shared_gate_up, shared_down
+            x,
+            self.gate_up_proj,
+            self.down_proj,
+            topk_weights,
+            topk_ids,
+            self.expert_map,
+            shared_gate_up,
+            shared_down,
+            *fp8,
         )
         if self.tp_size > 1 or self.ep_size > 1:
             dist.all_reduce(out)

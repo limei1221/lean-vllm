@@ -29,7 +29,8 @@ class DeepSeekMultiTokenPredictorLayer(nn.Module):
         super().__init__()
         self.enorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.hnorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.eh_proj = ReplicatedLinear(config.hidden_size * 2, config.hidden_size, bias=False)
+        # V3's checkpoint keeps eh_proj in bf16, as vLLM's plain nn.Linear for it assumes.
+        self.eh_proj = ReplicatedLinear(config.hidden_size * 2, config.hidden_size, bias=False, quantize=False)
         self.shared_head = SharedHead(config)
         self.mtp_block = DeepseekV2DecoderLayer(config, layer_idx, enable_expert_parallel)
 

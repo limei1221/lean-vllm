@@ -4,6 +4,7 @@ Token-expert pairs are sorted by expert and padded to whole row blocks, so each 
 Buffer sizes depend on input shapes; the padded row count stays on the GPU to support CUDA graph capture.
 Tile sizes come from tuned JSON files for each expert count, intermediate size, and GPU, or from defaults.
 benchmarks/tune_moe.py writes these config files.
+With block-quantized fp8 weights, each GEMM quantizes its input per token and scales each K tile's product.
 """
 
 import functools
@@ -16,6 +17,7 @@ from collections.abc import Callable
 import torch
 
 from lean_vllm import envs
+from lean_vllm.layers.fp8 import per_token_group_quant_fp8
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +37,8 @@ else:
         a_ptr,
         b_ptr,
         c_ptr,
+        a_scale_ptr,
+        b_scale_ptr,
         sorted_pairs_ptr,
         block_experts_ptr,
         num_rows_ptr,
@@ -50,14 +54,23 @@ else:
         stride_bk,
         stride_cm,
         stride_cn,
+        stride_asm,
+        stride_bse,
+        stride_bsn,
         TOP_K: tl.constexpr,
         MUL_ROUTED_WEIGHT: tl.constexpr,
+        GROUP_N: tl.constexpr,
+        GROUP_K: tl.constexpr,
         BLOCK_SIZE_M: tl.constexpr,
         BLOCK_SIZE_N: tl.constexpr,
         BLOCK_SIZE_K: tl.constexpr,
         GROUP_SIZE_M: tl.constexpr,
     ):
-        """Compute one output tile: C[pair] = A[pair // TOP_K] @ B[expert].T, optionally scaled by routing weights."""
+        """Compute one output tile: C[pair] = A[pair // TOP_K] @ B[expert].T, optionally scaled by routing weights.
+
+        With GROUP_K > 0, A and B are fp8: each K tile's product is scaled by A's per-token group scale and B's
+        GROUP_N x GROUP_K block scale. BLOCK_SIZE_K divides GROUP_K, so a K tile has one scale.
+        """
         pid = tl.program_id(0)
         num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
         # Process nearby row blocks for each column tile to encourage reuse of weight tiles in L2.
@@ -84,12 +97,22 @@ else:
         a_ptrs = a_ptr + (offs_pair // TOP_K)[:, None] * stride_am + offs_k[None, :] * stride_ak
         b_ptrs = b_ptr + expert * stride_be + offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn
 
+        if GROUP_K > 0:
+            a_scale_ptrs = a_scale_ptr + (offs_pair // TOP_K) * stride_asm
+            b_scale_ptrs = b_scale_ptr + expert * stride_bse + (offs_n // GROUP_N) * stride_bsn
+
         acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
         for k in range(tl.cdiv(K, BLOCK_SIZE_K)):
             k_mask = offs_k < K - k * BLOCK_SIZE_K
             a = tl.load(a_ptrs, mask=pair_mask[:, None] & k_mask[None, :], other=0.0)
             b = tl.load(b_ptrs, mask=k_mask[:, None], other=0.0)
-            acc = tl.dot(a, b, acc=acc)
+            if GROUP_K > 0:
+                k_group = k * BLOCK_SIZE_K // GROUP_K  # scales are contiguous along K
+                a_s = tl.load(a_scale_ptrs + k_group, mask=pair_mask, other=0.0)
+                b_s = tl.load(b_scale_ptrs + k_group)
+                acc += tl.dot(a, b) * a_s[:, None] * b_s[None, :]
+            else:
+                acc = tl.dot(a, b, acc=acc)
             a_ptrs += BLOCK_SIZE_K * stride_ak
             b_ptrs += BLOCK_SIZE_K * stride_bk
 
@@ -301,19 +324,23 @@ def use_triton(x: torch.Tensor) -> bool:
     return available and name != "torch"
 
 
-def get_config_file_name(E: int, N: int, device_name: str | None = None) -> str:
-    """Return a vLLM-compatible bf16 config filename. N is each expert's intermediate size after tensor parallelism."""
+def get_config_file_name(E: int, N: int, device_name: str | None = None, block_shape: list[int] | None = None) -> str:
+    """Return a vLLM-compatible config filename. N is each expert's intermediate size after tensor parallelism.
+
+    A block_shape names the block-quantized fp8 file, as vLLM's dtype=fp8_w8a8 does.
+    """
     if device_name is None:
         device_name = re.sub(r"[\s/]+", "_", torch.cuda.get_device_name())
     if "H200" in device_name.split("_"):
         device_name = "NVIDIA_H200"
-    return f"E={E},N={N},device_name={device_name}.json"
+    fp8 = "" if block_shape is None else f",dtype=fp8_w8a8,block_shape=[{block_shape[0]},{block_shape[1]}]"
+    return f"E={E},N={N},device_name={device_name}{fp8}.json"
 
 
 @functools.lru_cache
-def get_moe_configs(E: int, N: int) -> dict[int, dict] | None:
+def get_moe_configs(E: int, N: int, block_shape: tuple[int, int] | None = None) -> dict[int, dict] | None:
     """Return a batch-size-to-config mapping from the first file found, or None if no file exists."""
-    file_name = get_config_file_name(E, N)
+    file_name = get_config_file_name(E, N, block_shape=None if block_shape is None else list(block_shape))
     folders = [envs.LEAN_VLLM_TUNED_CONFIG_FOLDER, CONFIG_DIR]
     for path in (os.path.join(folder, file_name) for folder in folders if folder):
         if os.path.exists(path):
@@ -326,8 +353,19 @@ def get_moe_configs(E: int, N: int) -> dict[int, dict] | None:
     return None
 
 
-def get_default_config(M: int, E: int) -> dict:
+def get_default_config(M: int, E: int, block_shape: list[int] | None = None) -> dict:
     """Return default launch settings, using larger K tiles for small batches and more warps for large batches."""
+    if block_shape is not None:
+        # vLLM's fp8 block defaults: one K tile per scale block, and a narrower N tile for the smallest batches.
+        narrow = M <= 8 and block_shape[0] % 64 == 0
+        return dict(
+            BLOCK_SIZE_M=16 if M <= 64 else 64,
+            BLOCK_SIZE_N=64 if narrow else block_shape[0],
+            BLOCK_SIZE_K=block_shape[1],
+            GROUP_SIZE_M=1 if M <= 16 else 32,
+            num_warps=4,
+            num_stages=(4 if M <= 4 else 3) if narrow else 3,
+        )
     block_m = 16 if M <= 32 else 32 if M <= 96 else 64 if M <= 512 else 128
     return dict(
         BLOCK_SIZE_M=block_m,
@@ -340,13 +378,17 @@ def get_default_config(M: int, E: int) -> dict:
     )
 
 
-def try_get_optimal_moe_config(E: int, N: int, M: int) -> dict:
+def try_get_optimal_moe_config(E: int, N: int, M: int, block_shape: list[int] | None = None) -> dict:
     """Return the tuned config for the nearest batch size M (in tokens), or the default if none is available."""
-    configs = get_moe_configs(E, N)
+    configs = get_moe_configs(E, N, None if block_shape is None else tuple(block_shape))
     if configs:
         config = configs[min(configs, key=lambda m: abs(m - M))]
-        return {k: v for k, v in config.items() if k != "SPLIT_K"}  # this kernel does not support splitting K
-    return get_default_config(M, E)
+        config = {k: v for k, v in config.items() if k != "SPLIT_K"}  # this kernel does not support splitting K
+        if block_shape is not None:
+            # A K tile must not span two scale blocks; vLLM's fp8 files hold 256-wide tiles, which it caps too.
+            config["BLOCK_SIZE_K"] = min(config["BLOCK_SIZE_K"], block_shape[1])
+        return config
+    return get_default_config(M, E, block_shape)
 
 
 def align_blocks(topk_ids: torch.Tensor, num_experts: int, block_m: int) -> tuple[torch.Tensor, ...]:
@@ -494,16 +536,23 @@ def fused_experts(
     act_fn: Callable[[torch.Tensor], torch.Tensor],
     expert_map: torch.Tensor | None = None,
     config: dict | None = None,
+    gate_up_scale: torch.Tensor | None = None,
+    down_scale: torch.Tensor | None = None,
+    block_shape: list[int] | None = None,
 ) -> torch.Tensor:
     """Run x through its top-k experts: align pairs, multiply, apply the activation, multiply again, and sum.
 
     The second matrix multiply applies routing weights before outputs are summed for each token.
     With expert_map, the weights hold this rank's experts, and blocks for other ranks' experts write zeros.
     A nonempty config overrides the selected launch settings, allowing the tuner to try different settings.
+    With block_shape, the weights are fp8 with per-block scales, and each GEMM's input is quantized to fp8.
     """
     num_tokens, _ = x.shape  # [T, D]
     num_experts, gate_up_size, hidden_size = gate_up_proj.shape  # [E, 2I, D]
-    launch = config or try_get_optimal_moe_config(num_experts, down_proj.size(2), num_tokens)
+    launch = config or try_get_optimal_moe_config(num_experts, down_proj.size(2), num_tokens, block_shape)
+    group_n, group_k = block_shape or (0, 0)
+    if block_shape is not None:
+        assert group_k % launch["BLOCK_SIZE_K"] == 0, "a K tile must not span two fp8 scale blocks"
     if expert_map is not None:
         num_experts = expert_map.numel()  # group pairs by global expert ID before mapping blocks to local IDs
     top_k = topk_ids.size(1)
@@ -513,13 +562,25 @@ def fused_experts(
     )
     topk_weights = topk_weights.flatten()  # one weight per pair; the second GEMM scales its fp32 accumulator
 
-    def gemm(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor, pairs_per_row: int, mul_routed_weight: bool):
+    def gemm(
+        a: torch.Tensor,
+        b: torch.Tensor,
+        c: torch.Tensor,
+        pairs_per_row: int,
+        mul_routed_weight: bool,
+        b_scale: torch.Tensor | None,
+    ):
         n, k = b.shape[1], b.shape[2]
+        a_scale = None
+        if b_scale is not None:
+            a, a_scale = per_token_group_quant_fp8(a, group_k)
         grid = (block_experts.numel() * triton.cdiv(n, launch["BLOCK_SIZE_N"]),)
         fused_moe_kernel[grid](
             a,
             b,
             c,
+            a_scale,
+            b_scale,
             sorted_pairs,
             block_experts,
             num_rows,
@@ -535,15 +596,20 @@ def fused_experts(
             b.stride(2),
             c.stride(0),
             c.stride(1),
+            a_scale.stride(0) if a_scale is not None else 0,
+            b_scale.stride(0) if b_scale is not None else 0,
+            b_scale.stride(1) if b_scale is not None else 0,
             TOP_K=pairs_per_row,
             MUL_ROUTED_WEIGHT=mul_routed_weight,
+            GROUP_N=group_n,
+            GROUP_K=group_k,
             **launch,
         )
 
     # Each GEMM writes every pair's output row, so its output buffer needs no initialization.
     h = torch.empty(num_pairs, gate_up_size, device=x.device, dtype=x.dtype)  # [T*K, 2I]
-    gemm(x, gate_up_proj, h, top_k, mul_routed_weight=False)  # x has one row per token
+    gemm(x, gate_up_proj, h, top_k, mul_routed_weight=False, b_scale=gate_up_scale)  # x has one row per token
     h = act_fn(h)  # [T*K, 2I] -> [T*K, I]
     out = torch.empty(num_pairs, hidden_size, device=x.device, dtype=x.dtype)  # [T*K, D]
-    gemm(h, down_proj, out, 1, mul_routed_weight=True)  # h is already one row per pair
+    gemm(h, down_proj, out, 1, mul_routed_weight=True, b_scale=down_scale)  # h is already one row per pair
     return out.view(num_tokens, top_k, hidden_size).sum(dim=1)  # [T*K, D] -> [T, K, D] -> [T, D]

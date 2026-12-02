@@ -307,6 +307,17 @@ def test_a_tuned_file_maps_each_batch_to_its_nearest_entry(tuned_folder):
     assert try_get_optimal_moe_config(8, 16, 4096) == tile(64)  # SPLIT_K dropped: the kernel has none
 
 
+def test_an_fp8_file_is_found_by_its_vllm_name_and_its_wide_k_tiles_capped(tuned_folder):
+    """vLLM's fp8 files often tune 256-wide K tiles, which would span two 128-wide scale blocks."""
+    wide = {**tile(16), "BLOCK_SIZE_K": 256}
+    name = "E=8,N=16,device_name=NVIDIA_H100_80GB_HBM3,dtype=fp8_w8a8,block_shape=[128,128].json"
+    assert get_config_file_name(8, 16, "NVIDIA_H100_80GB_HBM3", block_shape=[128, 128]) == name
+    (tuned_folder / name).write_text(json.dumps({"1": wide, "64": tile(32)}))
+    assert try_get_optimal_moe_config(8, 16, 1, [128, 128]) == tile(16)
+    assert try_get_optimal_moe_config(8, 16, 64, [128, 128]) == tile(32)
+    assert try_get_optimal_moe_config(8, 16, 1) == get_default_config(1, 8)  # bf16 reads its own file
+
+
 def test_no_file_falls_back_to_vllm_defaults(tuned_folder):
     assert get_moe_configs(8, 16) is None
     assert try_get_optimal_moe_config(8, 16, 7) == get_default_config(7, 8)

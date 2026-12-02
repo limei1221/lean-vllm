@@ -12,7 +12,7 @@ things Qwen3 doesn't:
 | --- | --- |
 | DeepSeek-V2-Lite, V2-Lite-Chat (16B, 2.4B active) | Served and benchmarked on one H100 |
 | DeepSeek-V2 (236B) | Tested on tiny checkpoints only |
-| DeepSeek-V3 architecture | Tested on tiny checkpoints only; FP8 weights not supported |
+| DeepSeek-V3 architecture | Tested on tiny checkpoints only, including [FP8](fp8-weights.md) ones |
 
 Outputs match transformers on tiny random checkpoints. Real-weight outputs
 have not yet been compared against vLLM.
@@ -34,8 +34,8 @@ graphs.
 
 `--tensor-parallel-size N` shards attention heads and expert weights. Add
 `--enable-expert-parallel` to place whole experts on each GPU instead. Both
-are tested on CPU only. Pipeline parallelism, data parallelism and
-quantization are not supported.
+are tested on CPU only. Pipeline parallelism and data parallelism are not
+supported; the only quantization is [block FP8](fp8-weights.md).
 
 On one H100, median TPOT with no queueing is 4.7 ms against vLLM 0.26.0's
 4.3 ms. Under load, goodput is within 1.1% of vLLM's up to load 48, and peaks
@@ -81,7 +81,9 @@ As in vLLM, the Triton tile sizes are tuned offline for each batch size:
 uv run python benchmarks/tune_moe.py --model ~/workspace/huggingface/DeepSeek-V2-Lite-Chat --tune
 ```
 
-This writes `E={experts},N={intermediate size},device_name={GPU}.json`. Pass
+This writes `E={experts},N={intermediate size},device_name={GPU}.json`, with
+`,dtype=fp8_w8a8,block_shape=[128,128]` before `.json` for an
+[FP8 checkpoint](fp8-weights.md). Pass
 `--tp-size` and `--enable-expert-parallel` to tune the shape one rank holds.
 At runtime the layer looks in `$LEAN_VLLM_TUNED_CONFIG_FOLDER`, then in
 `lean_vllm/layers/moe_configs/`, and otherwise uses vLLM's defaults with a

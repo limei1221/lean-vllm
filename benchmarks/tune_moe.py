@@ -3,6 +3,7 @@
 Every config in the search space is timed on random routing for each batch size, and the fastest is written to
 E=..,N=..,device_name=...json, the file lean_vllm/layers/fused_moe.py looks up at runtime. Without --tune, it
 times the config the runtime would pick. One GPU; vLLM spreads batch sizes over GPUs with Ray.
+An fp8 checkpoint is tuned with fp8 weights and written to the file name vLLM gives it (dtype=fp8_w8a8,block_shape=...).
 
     uv run python benchmarks/tune_moe.py --model ~/workspace/huggingface/DeepSeek-V2-Lite-Chat --tune
 """
@@ -19,6 +20,7 @@ import triton
 from tqdm import tqdm
 from transformers import AutoConfig
 
+from lean_vllm.layers.fp8 import Fp8Config, quantize_block_fp8
 from lean_vllm.layers.fused_moe import (
     CONFIG_DIR,
     fused_experts,
@@ -37,16 +39,23 @@ SEARCH_SPACE = dict(
     num_warps=[4, 8],
     num_stages=[2, 3, 4, 5],
 )
-CACHE_CLEAR_INTERVAL = 50  # configs between clearing compiled kernels, which otherwise pile up
+CACHE_CLEAR_INTERVAL = 50  # periodically release unused GPU memory during tuning
 
 
-def search_space() -> list[dict]:
+def search_space(block_shape: list[int] | None = None) -> list[dict]:
+    """All configs; with fp8 blocks, only those whose K tile stays within one scale block."""
     keys, values = zip(*SEARCH_SPACE.items())
-    return [dict(zip(keys, config)) for config in product(*values)]
+    configs = [dict(zip(keys, config)) for config in product(*values)]
+    return [c for c in configs if block_shape is None or block_shape[1] % c["BLOCK_SIZE_K"] == 0]
+
+
+def fp8_block_shape(path: str) -> list[int] | None:
+    fp8 = Fp8Config.from_hf_config(AutoConfig.from_pretrained(path))
+    return None if fp8 is None else [fp8.block_n, fp8.block_k]
 
 
 def model_shape(path: str, tp_size: int, enable_expert_parallel: bool) -> tuple[int, int, int, int]:
-    """(experts on a rank, intermediate size per expert on a rank, hidden size, top-k), as the layer shards them."""
+    """Return the local expert count, local intermediate size per expert, hidden size, and experts per token."""
     config = AutoConfig.from_pretrained(path)
     E, N = config.n_routed_experts, config.moe_intermediate_size
     if enable_expert_parallel:
@@ -67,13 +76,19 @@ def benchmark_config(
     top_k: int,
     dtype: torch.dtype,
     num_iters: int,
+    block_shape: list[int] | None = None,
 ) -> float:
-    """Mean microseconds per call: 10 calls in one CUDA graph, replayed num_iters times on fresh routing."""
+    """Return mean microseconds per fused_experts call. Each timed replay runs 10 calls with the same routing."""
     x = torch.randn(num_tokens, hidden_size, dtype=dtype)
     gate_up_proj = torch.randn(E, 2 * N, hidden_size, dtype=dtype)
     down_proj = torch.randn(E, hidden_size, N, dtype=dtype)
+    fp8: dict = {}
+    if block_shape is not None:
+        gate_up_proj, gate_up_scale = quantize_block_fp8(gate_up_proj, *block_shape)
+        down_proj, down_scale = quantize_block_fp8(down_proj, *block_shape)
+        fp8 = dict(gate_up_scale=gate_up_scale, down_scale=down_scale, block_shape=block_shape)
     gating_output = torch.randn(num_iters, num_tokens, E, dtype=torch.float32)
-    # Graph inputs: each iteration copies its routing in before the replay. The dtypes select_experts returns.
+    # Copy each iteration's routing into the same buffers so the captured graph sees the new weights and IDs.
     topk_weights = torch.empty(num_tokens, top_k, dtype=torch.float32)
     topk_ids = torch.empty(num_tokens, top_k, dtype=torch.int32)
 
@@ -83,10 +98,10 @@ def benchmark_config(
         topk_ids.copy_(ids)
 
     def run():
-        fused_experts(x, gate_up_proj, down_proj, topk_weights, topk_ids, silu_and_mul, config=config)
+        fused_experts(x, gate_up_proj, down_proj, topk_weights, topk_ids, silu_and_mul, config=config, **fp8)
 
     prepare(0)
-    run()  # compiles, and raises OutOfResources for a config that does not fit
+    run()  # compile the kernels before graph capture
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -116,14 +131,16 @@ def clear_cache():
     torch.cuda.empty_cache()
 
 
-def tune(num_tokens: int, shape: tuple, dtype: torch.dtype, configs: list[dict]) -> tuple[dict, float]:
+def tune(
+    num_tokens: int, shape: tuple, dtype: torch.dtype, configs: list[dict], block_shape: list[int] | None
+) -> tuple[dict, float]:
     best_config, best_time = None, float("inf")
     for i, config in enumerate(tqdm(configs, desc=f"batch {num_tokens}", leave=False)):
         try:
-            # 20 iterations: enough to rank, not to report.
-            kernel_time = benchmark_config(config, num_tokens, *shape, dtype, num_iters=20)
+            # Use fewer timed replays when comparing configs.
+            kernel_time = benchmark_config(config, num_tokens, *shape, dtype, num_iters=20, block_shape=block_shape)
         except triton.runtime.autotuner.OutOfResources:
-            continue  # too much shared memory or too many registers for this GPU
+            continue  # skip configs that exceed the GPU resource limit
         if kernel_time < best_time:
             best_config, best_time = config, kernel_time
         if i and i % CACHE_CLEAR_INTERVAL == 0:
@@ -133,8 +150,8 @@ def tune(num_tokens: int, shape: tuple, dtype: torch.dtype, configs: list[dict])
     return best_config, best_time
 
 
-def save_configs(configs: dict[int, dict], E: int, N: int, save_dir: str) -> str:
-    path = os.path.join(save_dir, get_config_file_name(E, N))
+def save_configs(configs: dict[int, dict], E: int, N: int, save_dir: str, block_shape: list[int] | None = None) -> str:
+    path = os.path.join(save_dir, get_config_file_name(E, N, block_shape=block_shape))
     os.makedirs(save_dir, exist_ok=True)
     with open(path, "w") as f:
         json.dump({"triton_version": triton.__version__, **configs}, f, indent=4)
@@ -156,24 +173,27 @@ def main():
     torch.set_default_device("cuda")
     torch.manual_seed(args.seed)
     dtype = torch.bfloat16
-    shape = model_shape(os.path.expanduser(args.model), args.tp_size, args.enable_expert_parallel)
+    path = os.path.expanduser(args.model)
+    shape = model_shape(path, args.tp_size, args.enable_expert_parallel)
+    block_shape = fp8_block_shape(path)
     E, N, hidden_size, top_k = shape
-    print(f"E={E} N={N} hidden_size={hidden_size} top_k={top_k} on {torch.cuda.get_device_name()}")
+    fp8 = "" if block_shape is None else f" fp8 blocks {block_shape}"
+    print(f"E={E} N={N} hidden_size={hidden_size} top_k={top_k}{fp8} on {torch.cuda.get_device_name()}")
 
     if not args.tune:
         for num_tokens in args.batch_size:
-            config = try_get_optimal_moe_config(E, N, num_tokens)
-            kernel_time = benchmark_config(None, num_tokens, *shape, dtype, num_iters=100)
+            config = try_get_optimal_moe_config(E, N, num_tokens, block_shape)
+            kernel_time = benchmark_config(None, num_tokens, *shape, dtype, num_iters=100, block_shape=block_shape)
             print(f"batch {num_tokens}: {kernel_time:.1f} us with {config}")
         return
 
-    configs = search_space()
+    configs = search_space(block_shape)
     print(f"tuning over {len(configs)} configs per batch size")
     best = {}
     for num_tokens in args.batch_size:
-        best[num_tokens], kernel_time = tune(num_tokens, shape, dtype, configs)
+        best[num_tokens], kernel_time = tune(num_tokens, shape, dtype, configs, block_shape)
         print(f"[{datetime.now().ctime()}] batch {num_tokens}: {kernel_time:.1f} us with {best[num_tokens]}")
-    print(f"wrote {save_configs(best, E, N, args.save_dir)}")
+    print(f"wrote {save_configs(best, E, N, args.save_dir, block_shape)}")
 
 
 if __name__ == "__main__":

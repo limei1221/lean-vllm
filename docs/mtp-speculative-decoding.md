@@ -12,11 +12,14 @@ uv run lean-vllm serve <deepseek-v3-style checkpoint> \
     --speculative-config '{"method": "mtp", "num_speculative_tokens": 2}'
 ```
 
-The config follows vLLM's; `method` is `mtp` or `deepseek_mtp`. The checkpoint
-must contain MTP layers; DeepSeek-V2 and Qwen3 have none.
+The config uses vLLM's format. In lean-vLLM, `deepseek_mtp` is an alias for
+`mtp`. Both use the checkpoint's own MTP layers to draft tokens. If you omit
+`method`, it defaults to `mtp`. The checkpoint must contain MTP layers.
+DeepSeek-V2 and Qwen3 have none.
 
 **Status:** tested on CPU with tiny random checkpoints only. It has not run on
-a GPU, and no real V3 model has run, because FP8 weights are not supported.
+a GPU, and no real V3 model has run. [FP8 weights](fp8-weights.md), the
+format V3 ships in, are supported but tested on tiny checkpoints only.
 
 **Limitations:**
 

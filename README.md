@@ -24,8 +24,10 @@ On top of [nano-vLLM](#credit), lean-vLLM adds these vLLM features:
 - [Disaggregated prefill/decode](docs/disaggregated-prefill.md): separate
   engines connected by NIXL KV-cache transfer, GPU to GPU across different
   tensor-parallel sizes, and a proxy.
+- [FP8 weights](docs/fp8-weights.md): block-quantized checkpoints such as
+  DeepSeek-V3 and Qwen3-FP8, with W8A8 Triton GEMMs and fused MoE.
 
-MTP and disaggregation have CPU checks; GPU validation is still pending.
+MTP, disaggregation and FP8 have CPU checks; GPU validation is still pending.
 
 ## Repository structure
 
@@ -62,7 +64,9 @@ print(outputs[0]["text"])
 Runs on CPU or NVIDIA CUDA. For GPU kernels, use `uv sync --extra cuda`;
 see [backend requirements](docs/attention-backends.md#installing-the-kernels).
 Supported architectures: Qwen3, DeepSeek-V2, and DeepSeek-V3. V3 is tested
-only on tiny checkpoints, not at full scale; FP8 weights are not supported.
+only on tiny checkpoints, not at full scale. Block-quantized
+[FP8 checkpoints](docs/fp8-weights.md) are supported, tested on tiny
+checkpoints only.
 
 Serve the same model through the OpenAI-compatible API:
 

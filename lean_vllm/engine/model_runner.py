@@ -24,6 +24,7 @@ from lean_vllm.engine.sampled_tokens import SampledTokens
 from lean_vllm.engine.sequence import Sequence
 from lean_vllm.kv_transfer import KVConnectorMetadata, KVConnectorOutput, KVOutputAggregator, create_worker_connector
 from lean_vllm.layers.attention import Attention, MLAAttention, register_layers
+from lean_vllm.layers.fp8 import Fp8Config, set_fp8_config
 from lean_vllm.layers.sampler import Sampler
 from lean_vllm.models import get_drafter_class, get_model_class
 from lean_vllm.spec_decode import RejectionSampler
@@ -114,12 +115,15 @@ class ModelRunner:
         torch.set_default_dtype(hf_config.dtype)
         torch.set_default_device(self.device)
         model_kwargs = {"enable_expert_parallel": True} if config.enable_expert_parallel else {}
-        self.model = model_cls(hf_config, **model_kwargs)
+        fp8_config = Fp8Config.from_hf_config(hf_config)
+        with set_fp8_config(fp8_config):
+            self.model = model_cls(hf_config, **model_kwargs)
         register_layers(self.model)  # attention ops need registered layers before warmup
         drafter = None
         if config.speculative is not None:
             # Keep the drafter separate so it can compile and capture graphs independently of the target model.
-            drafter = get_drafter_class(hf_config)(hf_config, config.enable_expert_parallel)
+            with set_fp8_config(fp8_config):
+                drafter = get_drafter_class(hf_config)(hf_config, config.enable_expert_parallel)
             register_layers(drafter)
         # Graph support depends on every attention backend, including the drafter's.
         layers = [module for module in self.model.modules() if isinstance(module, Attention)]

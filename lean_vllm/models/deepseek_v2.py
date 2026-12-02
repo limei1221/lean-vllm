@@ -6,6 +6,7 @@ from transformers import PretrainedConfig
 
 from lean_vllm.layers.attention import MLAAttention
 from lean_vllm.layers.embed_head import ParallelLMHead, VocabParallelEmbedding
+from lean_vllm.layers.fp8 import dequantize_block_fp8
 from lean_vllm.layers.layernorm import RMSNorm
 from lean_vllm.layers.linear import (
     ColumnParallelLinear,
@@ -17,7 +18,6 @@ from lean_vllm.layers.linear import (
 from lean_vllm.layers.moe import FusedMoE
 from lean_vllm.layers.rotary_embedding import get_rope, rope_config, yarn_get_mscale
 from lean_vllm.models.qwen3 import Qwen3MLP as DeepseekV2MLP  # the same gated silu MLP
-
 
 # T = num_tokens, H = hidden_size, N = num_local_heads, L = kv_lora_rank,
 # P = qk_nope_head_dim, R = qk_rope_head_dim, V = v_head_dim, n = number of latents expanded
@@ -105,7 +105,11 @@ class DeepseekV2Attention(nn.Module):
         """Per-head views of kv_b_proj for attention in latent space: W_UK_T [N, P, L] and W_UV [N, L, V]."""
         if self._latent_projections is not None:
             return self._latent_projections
-        kv_b_proj_weight = self.kv_b_proj.weight.T.view(
+        weight, fp8 = self.kv_b_proj.weight, self.kv_b_proj.fp8
+        if fp8 is not None:  # decode multiplies by these in the model dtype, so dequantize once, as vLLM does
+            dtype = self.kv_a_layernorm.weight.dtype
+            weight = dequantize_block_fp8(weight, self.kv_b_proj.weight_scale_inv, fp8.block_n, fp8.block_k, dtype)
+        kv_b_proj_weight = weight.T.view(
             self.kv_lora_rank,
             self.num_local_heads,
             self.qk_nope_head_dim + self.v_head_dim,
@@ -115,7 +119,10 @@ class DeepseekV2Attention(nn.Module):
         return W_UK.permute(1, 2, 0), W_UV.transpose(0, 1)
 
     def process_weights_after_loading(self):
-        """Cache projection views after loading so each step can reuse them without copying weight data."""
+        """Cache projection views after loading so each step can reuse them without copying weight data.
+
+        With fp8 weights, cache dequantized copies instead.
+        """
         self._latent_projections = None
         self._latent_projections = self.latent_projections()
 
@@ -169,7 +176,7 @@ class DeepseekV2MoE(nn.Module):
         self.topk_group = config.topk_group
         self.renormalize = config.norm_topk_prob
         self.routed_scaling_factor = config.routed_scaling_factor
-        self.gate = ReplicatedLinear(config.hidden_size, config.n_routed_experts, bias=False)
+        self.gate = ReplicatedLinear(config.hidden_size, config.n_routed_experts, bias=False, quantize=False)
         self.gate.weight.data = self.gate.weight.data.float()  # keep router weights in fp32 to avoid casting each step
         if self.topk_method == "noaux_tc":
             # V3's balancing bias affects expert selection, but not the weights used to combine expert outputs.
@@ -207,7 +214,12 @@ class DeepseekV2MoE(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         shared = self.shared_experts
-        shared_weights = () if shared is None else (shared.gate_up_proj.weight, shared.down_proj.weight)
+        shared_weights: tuple = ()
+        if shared is not None:
+            gate_up, down = shared.gate_up_proj, shared.down_proj
+            shared_weights = (gate_up.weight, down.weight)
+            if gate_up.fp8 is not None:
+                shared_weights += (gate_up.weight_scale_inv, down.weight_scale_inv)
         return self.experts(hidden_states, *self.route(hidden_states), *shared_weights)
 
 
