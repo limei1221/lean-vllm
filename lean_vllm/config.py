@@ -4,6 +4,7 @@ import socket
 from dataclasses import dataclass
 from typing import Any
 
+import torch
 from transformers import AutoConfig
 
 from lean_vllm import envs
@@ -74,6 +75,8 @@ class Config:
         if not self.dist_port:  # resolved here, so spawned workers get the same one
             self.dist_port = _free_port()
         self.hf_config = AutoConfig.from_pretrained(self.model)
+        if getattr(self.hf_config, "dtype", None) is None:  # config.json names no dtype
+            self.hf_config.dtype = torch.bfloat16
         Fp8Config.from_hf_config(self.hf_config)  # raises for a quantization lean-vLLM does not run
         if self.enable_expert_parallel and not get_model_class(self.hf_config).supports_expert_parallel:
             raise ValueError(f"enable_expert_parallel needs a MoE model, and {self.hf_config.architectures} has none")
