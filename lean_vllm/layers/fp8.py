@@ -1,8 +1,9 @@
-"""Block-quantized FP8 weights, as DeepSeek-V3 and Qwen3-FP8 checkpoints store them.
+"""Block-quantized FP8 weights in DeepSeek-V3 and Qwen3-FP8 checkpoints.
 
-Each weight is e4m3 with one fp32 scale (`weight_scale_inv`) per block_n x block_k tile, so w = w_q * scale.
-Activations are quantized when used, per token in groups of block_k, so the GEMMs read FP8 on both sides (W8A8),
-as in vLLM's Triton path. Off CUDA, the torch functions here compute the same quantization and dequantize to matmul.
+The e4m3 weights in each block_n x block_k tile share one fp32 scale from `weight_scale_inv`.
+Multiply the stored weights by that scale to dequantize them. Each token's activations are quantized
+in groups of block_k values. The Triton matmul reads both inputs in FP8 (W8A8). The torch fallback
+dequantizes both inputs before multiplying them.
 """
 
 from collections.abc import Iterator
@@ -14,13 +15,13 @@ import torch.nn.functional as F
 
 FP8_DTYPE = torch.float8_e4m3fn
 FP8_MAX = torch.finfo(FP8_DTYPE).max
-EPS = 1e-10  # the smallest absmax a group is scaled from, so a group of zeros does not divide by zero
+EPS = 1e-10  # keeps the scale positive even when all values are zero
 
 _IMPORT_ERROR: ImportError | None = None
 try:
     import triton
     import triton.language as tl
-except ImportError as e:  # installed by the cuda extra
+except ImportError as e:  # the cuda extra installs Triton
     _IMPORT_ERROR = e
 else:
 
@@ -28,14 +29,14 @@ else:
     def per_token_group_quant_kernel(
         x_ptr, x_q_ptr, x_s_ptr, groups_per_row, stride_x, group_size, eps, FP8_MAX: tl.constexpr, BLOCK: tl.constexpr
     ):
-        """Quantize one group of one row: scale by its absmax / FP8_MAX, then cast to fp8."""
+        """Quantize one group in one row and store its fp8 values and fp32 scale."""
         group = tl.program_id(0)
         row, col = group // groups_per_row, group % groups_per_row
         cols = tl.arange(0, BLOCK)
         mask = cols < group_size
         x = tl.load(x_ptr + row.to(tl.int64) * stride_x + col * group_size + cols, mask=mask, other=0.0)
         x = x.to(tl.float32)
-        # Multiply by the reciprocal as torch does: a fast division can round differently at an fp8 boundary.
+        # Multiply by 1 / FP8_MAX as the torch path does; fast division can round differently at an fp8 boundary.
         scale = tl.maximum(tl.max(tl.abs(x)), eps) * (1.0 / FP8_MAX)
         x_q = tl.clamp(x / scale, -FP8_MAX, FP8_MAX)
         tl.store(x_q_ptr + group.to(tl.int64) * group_size + cols, x_q.to(x_q_ptr.dtype.element_ty), mask=mask)
@@ -63,9 +64,10 @@ else:
         BLOCK_SIZE_K: tl.constexpr,
         GROUP_SIZE_M: tl.constexpr,
     ):
-        """One output tile of C = A @ B.T, each K tile's product scaled by A's group and B's block scales.
+        """Compute one output tile of C = A @ B.T using vLLM's _w8a8_triton_block_scaled_mm approach.
 
-        Corresponds to vLLM's _w8a8_triton_block_scaled_mm. BLOCK_SIZE_K divides GROUP_K, so a K tile has one scale.
+        BLOCK_SIZE_K divides GROUP_K, so each step along K stays within one quantization group.
+        Scale each partial dot product by the activation scale for its row and the weight scale for its block.
         """
         pid = tl.program_id(0)
         num_pid_m = tl.cdiv(M, BLOCK_SIZE_M)
@@ -73,10 +75,12 @@ else:
         num_pid_in_group = GROUP_SIZE_M * num_pid_n
         first_pid_m = (pid // num_pid_in_group) * GROUP_SIZE_M
         group_size_m = min(num_pid_m - first_pid_m, GROUP_SIZE_M)
+        # pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
         pid_m = first_pid_m + (pid % group_size_m)
         pid_n = (pid % num_pid_in_group) // group_size_m
 
-        offs_m = (pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)) % M  # wrap loads; mask stores
+        # Wrap row and column indices for edge tile loads. The store below masks out-of-bounds outputs.
+        offs_m = (pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)) % M
         offs_n = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)) % N
         offs_k = tl.arange(0, BLOCK_SIZE_K)
         a_ptrs = a_ptr + offs_m[:, None] * stride_am + offs_k[None, :]
@@ -109,7 +113,7 @@ class Fp8Config:
 
     @classmethod
     def from_hf_config(cls, hf_config) -> "Fp8Config | None":
-        """Read the checkpoint's quantization_config; None for an unquantized checkpoint, and raise for others."""
+        """Read the fp8 block sizes; None if unquantized, ValueError if not block-wise dynamic e4m3 fp8."""
         quant = getattr(hf_config, "quantization_config", None)
         if quant is None:
             return None
@@ -133,7 +137,7 @@ _current: Fp8Config | None = None
 
 @contextmanager
 def set_fp8_config(config: Fp8Config | None) -> Iterator[None]:
-    """Layers built inside take fp8 weights when config is set, as vLLM passes quant_config to each layer."""
+    """Set the fp8 config for layer construction and restore the previous config on exit."""
     global _current
     previous, _current = _current, config
     try:
@@ -151,7 +155,7 @@ def cdiv(a: int, b: int) -> int:
 
 
 def block_range(offset: int, size: int, block: int) -> tuple[int, int]:
-    """Map weight indices [offset, offset + size) to the blocks covering them; block 1 maps a weight to itself."""
+    """Return the first block index and block count for a block-aligned shard; block 1 returns offset and size."""
     if offset % block:
         raise ValueError(f"a weight shard starting at {offset} does not start on a {block}-wide fp8 block")
     return offset // block, cdiv(size, block)
@@ -166,28 +170,28 @@ def quantize_block_fp8(weight: torch.Tensor, block_n: int, block_k: int) -> tupl
     *lead, n, k = weight.shape
     padded = F.pad(weight.float(), (0, cdiv(k, block_k) * block_k - k, 0, cdiv(n, block_n) * block_n - n))
     tiles = padded.view(*lead, cdiv(n, block_n), block_n, cdiv(k, block_k), block_k)
-    scale = tiles.abs().amax(dim=(-3, -1)).clamp(min=EPS) / FP8_MAX  # [..., N / block_n, K / block_k]
+    scale = tiles.abs().amax(dim=(-3, -1)).clamp(min=EPS) / FP8_MAX  # [..., cdiv(n, block_n), cdiv(k, block_k)]
     w_q = (tiles / scale[..., :, None, :, None]).clamp(-FP8_MAX, FP8_MAX).to(FP8_DTYPE)
     return w_q.view(padded.shape)[..., :n, :k].contiguous(), scale
 
 
 def dequantize_block_fp8(weight: torch.Tensor, scale: torch.Tensor, block_n: int, block_k: int, dtype: torch.dtype):
-    """Expand each tile's scale over the tile: [..., N, K] fp8 weights to dtype."""
+    """Multiply each fp8 weight by its tile's scale and cast the result to dtype."""
     n, k = weight.shape[-2:]
     scale = scale.repeat_interleave(block_n, dim=-2)[..., :n, :].repeat_interleave(block_k, dim=-1)[..., :k]
     return (weight.float() * scale).to(dtype)
 
 
 def per_token_group_quant_fp8_torch(x: torch.Tensor, group_size: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize each row's groups of group_size values: x = x_q * x_s, with x_s [..., K / group_size] in fp32."""
-    groups = x.float().unflatten(-1, (-1, group_size))
-    x_s = groups.abs().amax(dim=-1, keepdim=True).clamp(min=EPS) * (1.0 / FP8_MAX)
-    x_q = (groups / x_s).clamp(-FP8_MAX, FP8_MAX).to(FP8_DTYPE)
+    """Quantize groups along the last dimension. Return fp8 values shaped like x and one fp32 scale per group."""
+    groups = x.float().unflatten(-1, (-1, group_size))  # [..., K // group_size, group_size]
+    x_s = groups.abs().amax(dim=-1, keepdim=True).clamp(min=EPS) * (1.0 / FP8_MAX)  # [..., K // group_size, 1]
+    x_q = (groups / x_s).clamp(-FP8_MAX, FP8_MAX).to(FP8_DTYPE)  # [..., K // group_size, group_size]
     return x_q.flatten(-2), x_s.squeeze(-1)
 
 
 def per_token_group_quant_fp8(x: torch.Tensor, group_size: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize a [M, K] tensor in one launch on CUDA; rows may be strided, as a split of a wider tensor is."""
+    """Quantize groups within each row. The Triton path accepts [M, K] tensors with unit column stride."""
     assert x.size(-1) % group_size == 0, f"{x.size(-1)} columns do not split into groups of {group_size}"
     if not use_triton(x):
         return per_token_group_quant_fp8_torch(x, group_size)
@@ -211,7 +215,7 @@ def per_token_group_quant_fp8(x: torch.Tensor, group_size: int) -> tuple[torch.T
 
 
 def fake_quant_fp8(x: torch.Tensor, group_size: int) -> torch.Tensor:
-    """Round x through per-token-group fp8 and back, as the W8A8 GEMMs see it."""
+    """Quantize each activation group to fp8, then dequantize it back to x.dtype."""
     x_q, x_s = per_token_group_quant_fp8_torch(x, group_size)
     return (x_q.float().unflatten(-1, (-1, group_size)) * x_s.unsqueeze(-1)).flatten(-2).to(x.dtype)
 
@@ -231,7 +235,7 @@ def block_fp8_matmul(
     c = torch.empty(m, n, dtype=out_dtype, device=a_q.device)
     if not m:
         return c
-    # vLLM's default for this kernel; it ships tuned files per shape, and lean-vLLM none yet.
+    # vLLM's fallback when no tuned config exists for the shape; lean-vLLM ships none yet.
     config = dict(
         BLOCK_SIZE_M=64, BLOCK_SIZE_N=block_n, BLOCK_SIZE_K=block_k, GROUP_SIZE_M=32, num_warps=4, num_stages=2
     )
@@ -243,7 +247,7 @@ def block_fp8_matmul(
     return c
 
 
-# Opaque to torch.compile, as moe_experts is, so Inductor neither traces nor fuses into the Triton kernels.
+# Register a custom op so torch.compile treats the fp8 linear operation as a single call.
 @torch.library.custom_op("lean_vllm::fp8_linear", mutates_args=())
 def fp8_linear(
     x: torch.Tensor,
@@ -258,7 +262,7 @@ def fp8_linear(
     x_q, x_s = per_token_group_quant_fp8(x_2d, block_k)
     if use_triton(x):
         y = block_fp8_matmul(x_q, x_s, weight, weight_scale, block_n, block_k, x.dtype)
-    else:  # the same arithmetic in fp32: dequantize both sides, then multiply
+    else:  # dequantize both inputs before the fp32 matmul
         x_deq = (x_q.float().unflatten(-1, (-1, block_k)) * x_s.unsqueeze(-1)).flatten(-2)
         y = (x_deq @ dequantize_block_fp8(weight, weight_scale, block_n, block_k, torch.float32).T).to(x.dtype)
     if bias is not None:

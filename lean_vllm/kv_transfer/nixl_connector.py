@@ -37,16 +37,13 @@ from lean_vllm.kv_transfer.base import (
     KVTransferStats,
     ReqToRecv,
 )
+from lean_vllm.layers.fp8 import cdiv
 
 logger = logging.getLogger(__name__)
 
 HANDSHAKE_TIMEOUT = 5.0  # bound the handshake wait when a producer does not respond
 IDLE_WAIT = 0.01  # queue wait in seconds when no reads are pending
 BUSY_WAIT = 0.001  # shorter queue wait while polling reads in flight
-
-
-def _cdiv(a: int, b: int) -> int:
-    return -(-a // b)
 
 
 def make_agent(name: str):
@@ -78,7 +75,7 @@ def head_shares(rank: int, tp_size: int, remote_tp_size: int, num_heads: int) ->
     local, remote = num_heads // tp_size, num_heads // remote_tp_size
     start, end = rank * local, (rank + 1) * local
     shares = []
-    for remote_rank in range(start // remote, _cdiv(end, remote)):
+    for remote_rank in range(start // remote, cdiv(end, remote)):
         first, last = max(start, remote_rank * remote), min(end, (remote_rank + 1) * remote)
         shares.append(Share(remote_rank, first - remote_rank * remote, first - start, last - first))
     return shares
@@ -130,7 +127,7 @@ class NixlConnectorScheduler(KVConnectorScheduler):
         params = seq.kv_transfer_params
         if not params or not params.get("do_remote_prefill"):
             return 0, False
-        num_blocks = _cdiv(seq.num_prompt_tokens, self.block_size)
+        num_blocks = cdiv(seq.num_prompt_tokens, self.block_size)
         if len(params["remote_block_ids"]) != num_blocks:
             problem = f"{len(params['remote_block_ids'])} remote blocks for a {num_blocks}-block prompt"
             logger.warning("prefilling %s here instead: %s", seq.request_id, problem)
@@ -163,7 +160,7 @@ class NixlConnectorScheduler(KVConnectorScheduler):
         # Share prompt blocks only for remote decode requests that finished with length or stop, not an abort.
         if not params or not params.get("do_remote_decode") or seq.finish_reason not in ("length", "stop"):
             return False, None
-        block_ids = seq.block_table[: _cdiv(seq.num_prompt_tokens, self.block_size)]
+        block_ids = seq.block_table[: cdiv(seq.num_prompt_tokens, self.block_size)]
         self._reqs_to_send[seq.request_id] = block_ids
         kv = self.kv_transfer
         return True, dict(

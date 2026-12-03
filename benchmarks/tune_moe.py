@@ -2,7 +2,8 @@
 
 Every config in the search space is timed on random routing for each batch size, and the fastest is written to
 E=..,N=..,device_name=...json, the file lean_vllm/layers/fused_moe.py looks up at runtime. Without --tune, it
-times the config the runtime would pick. One GPU; vLLM spreads batch sizes over GPUs with Ray.
+times the config the runtime would pick. This script benchmarks each batch size in turn on one GPU, while vLLM
+uses Ray to benchmark different batch sizes in parallel across available GPUs.
 An fp8 checkpoint is tuned with fp8 weights and written to the file name vLLM gives it (dtype=fp8_w8a8,block_shape=...).
 
     uv run python benchmarks/tune_moe.py --model ~/workspace/huggingface/DeepSeek-V2-Lite-Chat --tune
