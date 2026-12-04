@@ -161,6 +161,18 @@ def block_range(offset: int, size: int, block: int) -> tuple[int, int]:
     return offset // block, cdiv(size, block)
 
 
+def check_block_k(name: str, input_size: int, block_k: int):
+    """Activations quantize in whole groups of block_k, so a weight's input width must hold whole blocks."""
+    if input_size % block_k:
+        raise ValueError(f"{name} has {input_size} input columns, not a multiple of the fp8 block width {block_k}")
+
+
+def check_device(device: torch.device):
+    """Triton compiles e4m3 fp8 only for compute capability 8.9 (Ada) and newer."""
+    if device.type == "cuda" and (capability := torch.cuda.get_device_capability(device)) < (8, 9):
+        raise ValueError(f"block fp8 needs a GPU with compute capability 8.9 or newer, not {capability}")
+
+
 def use_triton(x: torch.Tensor) -> bool:
     return _IMPORT_ERROR is None and x.is_cuda
 

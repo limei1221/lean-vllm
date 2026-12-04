@@ -87,7 +87,7 @@ else:
         offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
         c_ptrs = c_ptr + offs_pair[:, None] * stride_cm + offs_cn[None, :] * stride_cn
         c_mask = pair_mask[:, None] & (offs_cn < N)[None, :]
-        expert = tl.load(block_experts_ptr + pid_m)
+        expert = tl.load(block_experts_ptr + pid_m).to(tl.int64)  # expert * stride_be can pass 2**31
         if expert == -1:  # another expert-parallel rank's expert: write zeros for its pairs
             tl.store(c_ptrs, tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=c_ptr.dtype.element_ty), mask=c_mask)
             return

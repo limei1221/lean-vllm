@@ -10,6 +10,7 @@ from lean_vllm.layers.fp8 import (
     FP8_DTYPE,
     block_range,
     cdiv,
+    check_block_k,
     dequantize_block_fp8,
     fake_quant_fp8,
     fp8_linear,
@@ -286,6 +287,8 @@ class FusedMoE(nn.Module):
             self.gate_up_proj = nn.Parameter(torch.empty(gate_up_shape))
             self.down_proj = nn.Parameter(torch.empty(down_shape))
         else:
+            check_block_k("gate_up_proj", hidden_size, self.fp8.block_k)
+            check_block_k("down_proj", self.intermediate_size, self.fp8.block_k)
             self.gate_up_proj = nn.Parameter(torch.empty(gate_up_shape, dtype=FP8_DTYPE), requires_grad=False)
             self.down_proj = nn.Parameter(torch.empty(down_shape, dtype=FP8_DTYPE), requires_grad=False)
             # One fp32 scale per block_n x block_k tile of each expert, loaded from the experts' weight_scale_inv.

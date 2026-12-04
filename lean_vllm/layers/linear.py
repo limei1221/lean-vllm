@@ -3,7 +3,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 
-from lean_vllm.layers.fp8 import FP8_DTYPE, block_range, cdiv, get_fp8_config
+from lean_vllm.layers.fp8 import FP8_DTYPE, block_range, cdiv, check_block_k, get_fp8_config
 
 
 def divide(numerator, denominator):
@@ -28,6 +28,7 @@ class LinearBase(nn.Module):
         if self.fp8 is None:
             self.weight = nn.Parameter(torch.empty(output_size, input_size))
         else:
+            check_block_k(type(self).__name__, input_size, self.fp8.block_k)
             self.weight = nn.Parameter(torch.empty(output_size, input_size, dtype=FP8_DTYPE), requires_grad=False)
             # The checkpoint's name; despite it, w = w_q * scale.
             self.weight_scale_inv = nn.Parameter(

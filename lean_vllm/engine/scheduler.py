@@ -186,7 +186,8 @@ class Scheduler:
         """Move the head of the waiting queue into the running set, or to wait for its blocks from elsewhere."""
         self.waiting.pop()
         self.block_manager.allocate(seq, num_cached_blocks, self.num_lookahead_tokens)
-        if not seq.num_preemptions:  # as in vLLM, resumed requests are left out
+        # As in vLLM, resumed requests and a disabled prefix cache are left out.
+        if not seq.num_preemptions and self.block_manager.enable_prefix_caching:
             output.num_queried_tokens += seq.num_tokens
             output.num_cached_tokens += seq.num_cached_tokens
         if self.connector is not None:

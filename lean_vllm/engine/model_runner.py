@@ -24,7 +24,7 @@ from lean_vllm.engine.sampled_tokens import SampledTokens
 from lean_vllm.engine.sequence import Sequence
 from lean_vllm.kv_transfer import KVConnectorMetadata, KVConnectorOutput, KVOutputAggregator, create_worker_connector
 from lean_vllm.layers.attention import Attention, MLAAttention, register_layers
-from lean_vllm.layers.fp8 import Fp8Config, set_fp8_config
+from lean_vllm.layers.fp8 import Fp8Config, check_device, set_fp8_config
 from lean_vllm.layers.sampler import Sampler
 from lean_vllm.models import get_drafter_class, get_model_class
 from lean_vllm.spec_decode import RejectionSampler
@@ -116,6 +116,8 @@ class ModelRunner:
         torch.set_default_device(self.device)
         model_kwargs = {"enable_expert_parallel": True} if config.enable_expert_parallel else {}
         fp8_config = Fp8Config.from_hf_config(hf_config)
+        if fp8_config is not None:
+            check_device(self.device)
         with set_fp8_config(fp8_config):
             self.model = model_cls(hf_config, **model_kwargs)
         register_layers(self.model)  # attention ops need registered layers before warmup

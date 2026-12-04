@@ -12,6 +12,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from safetensors.torch import load_file, save_file
 from test_deepseek_v2 import row, runner, step, tiny_config  # noqa: F401
+from torch import nn
 from transformers import AutoConfig, Qwen3Config
 from transformers import DeepseekV3ForCausalLM as HFDeepseekV3ForCausalLM
 from transformers import Qwen3ForCausalLM as HFQwen3ForCausalLM
@@ -208,6 +209,46 @@ def test_a_merged_replicated_layer_may_end_on_a_partial_block(monkeypatch):
         layer.weight.weight_loader(layer.weight, w_q, shard)
         layer.weight_scale_inv.weight_loader(layer.weight_scale_inv, scale, shard)
     assert torch.equal(dequantized(layer), torch.cat([full for _, _, full in parts]))
+
+
+def test_an_unquantized_shard_of_an_fp8_layer_is_refused(monkeypatch, tmp_path):
+    """A bf16 q_proj next to fp8 k_proj and v_proj would leave q's scales unloaded."""
+    tp_rank(monkeypatch, 0, 1)
+
+    class Attn(nn.Module):
+        packed_modules_mapping = {"q_proj": ("qkv_proj", "q"), "k_proj": ("qkv_proj", "k"), "v_proj": ("qkv_proj", "v")}
+
+        def __init__(self):
+            super().__init__()
+            self.qkv_proj = QKVParallelLinear(16, 8, 2, 1)
+
+    with set_fp8_config(CONFIG):
+        model = Attn()
+    k_q, k_scale, _ = quantized(8, 16)
+    weights = {"q_proj.weight": torch.randn(16, 16), "k_proj.weight": k_q, "k_proj.weight_scale_inv": k_scale}
+    save_file(weights, tmp_path / "model.safetensors")
+    with pytest.raises(ValueError, match="q_proj.weight is torch.float32, but lean-vLLM builds its layer in fp8"):
+        load_model(model, str(tmp_path))
+
+
+def test_an_input_width_with_a_partial_block_is_refused(monkeypatch):
+    """Activations quantize in whole groups of block_k, so the forward pass could not run."""
+    tp_rank(monkeypatch, 0, 1)
+    with set_fp8_config(CONFIG), pytest.raises(ValueError, match="12 input columns"):
+        ReplicatedLinear(12, 16)
+    with set_fp8_config(CONFIG), pytest.raises(ValueError, match="down_proj has 12 input columns"):
+        FusedMoE(num_experts=2, top_k=1, hidden_size=16, intermediate_size=12)
+
+
+@pytest.mark.parametrize("capability, refused", [((8, 0), True), ((8, 9), False), ((9, 0), False)])
+def test_fp8_needs_compute_capability_8_9(monkeypatch, capability, refused):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
+    if refused:
+        with pytest.raises(ValueError, match=r"compute capability 8.9 or newer, not \(8, 0\)"):
+            fp8.check_device(torch.device("cuda"))
+    else:
+        fp8.check_device(torch.device("cuda"))
+    fp8.check_device(torch.device("cpu"))
 
 
 def test_layers_built_outside_the_config_or_opting_out_stay_unquantized(monkeypatch):
