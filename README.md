@@ -1,4 +1,4 @@
-# lean-vLLM
+# Lean-vLLM
 
 A lean inference engine for studying [vLLM](https://github.com/vllm-project/vllm)'s
 design and implementation. It extends
