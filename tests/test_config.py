@@ -55,6 +55,12 @@ def test_an_mla_model_takes_the_page_size_of_its_decode_kernel(make_config, monk
     assert "kvcache_block_size is 64" in caplog.text
 
 
+def test_a_config_with_no_dtype_runs_in_bfloat16(make_config, monkeypatch):
+    assert make_config().hf_config.dtype == torch.bfloat16
+    monkeypatch.setattr(FakeHFConfig, "dtype", torch.float16, raising=False)
+    assert make_config().hf_config.dtype == torch.float16  # a declared dtype is kept
+
+
 def test_the_rendezvous_port_is_picked_unless_given(make_config):
     """A fixed port would keep a second engine on the host from starting."""
     assert make_config().dist_port > 0

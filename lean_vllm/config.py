@@ -4,12 +4,14 @@ import socket
 from dataclasses import dataclass
 from typing import Any
 
+import torch
 from transformers import AutoConfig
 
 from lean_vllm import envs
 from lean_vllm.attention import LayerSpec, get_attention_backend
 from lean_vllm.engine.sequence import HASH_ALGOS
 from lean_vllm.kv_transfer import KVTransferConfig, parse_kv_transfer_config
+from lean_vllm.layers.fp8 import Fp8Config
 from lean_vllm.models import get_drafter_class, get_model_class
 from lean_vllm.spec_decode import SpeculativeConfig
 
@@ -73,6 +75,9 @@ class Config:
         if not self.dist_port:  # resolved here, so spawned workers get the same one
             self.dist_port = _free_port()
         self.hf_config = AutoConfig.from_pretrained(self.model)
+        if getattr(self.hf_config, "dtype", None) is None:  # config.json names no dtype
+            self.hf_config.dtype = torch.bfloat16
+        Fp8Config.from_hf_config(self.hf_config)  # raises for a quantization lean-vLLM does not run
         if self.enable_expert_parallel and not get_model_class(self.hf_config).supports_expert_parallel:
             raise ValueError(f"enable_expert_parallel needs a MoE model, and {self.hf_config.architectures} has none")
         if self.speculative_config and self.speculative is None:

@@ -44,7 +44,7 @@ def _cases():
     cases = []
     for backend_cls in BACKENDS:
         spec = LayerSpec(HEAD_DIM, NUM_HEADS, NUM_KV_HEADS, DTYPE[backend_cls.get_name()])
-        if not backend_cls.is_available() or backend_cls.validate(spec):
+        if not backend_cls.is_available() or backend_cls.validate_configuration(spec):
             continue
         if backend_cls.get_name() == "torch":
             devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
@@ -498,6 +498,19 @@ def test_a_named_backend_that_cannot_serve_the_layer_says_why(all_available, mon
     """Rather than fall back: a silent switch to a slower backend mid-benchmark is worse than a crash."""
     monkeypatch.setenv("LEAN_VLLM_ATTENTION_BACKEND", "flashinfer")
     with pytest.raises(RuntimeError, match=reason):
+        get_attention_backend(spec)
+
+
+@pytest.mark.parametrize(
+    "spec, reason",
+    [
+        (LayerSpec(128, 6, 4, torch.bfloat16), "torch: 6 query heads do not group over 4 key heads"),
+        (LayerSpec(128, 32, 8, torch.float64), "torch: dtype torch.float64"),
+    ],
+    ids=["head_count", "dtype"],
+)
+def test_automatic_selection_says_why_when_no_backend_serves_the_layer(all_available, spec, reason):
+    with pytest.raises(RuntimeError, match=f"no attention backend can serve .*{reason}"):
         get_attention_backend(spec)
 
 

@@ -20,8 +20,8 @@ class SchedulerOutput:
     # Counted while scheduling: advance() clears num_scheduled_tokens.
     num_prefill_tokens: int = 0
     num_decode_tokens: int = 0
-    num_queried_blocks: int = 0  # prefix cache, counted at admission
-    num_cached_blocks: int = 0
+    num_queried_tokens: int = 0  # prefix cache, counted at admission
+    num_cached_tokens: int = 0
     kv_connector_metadata: KVConnectorMetadata | None = None  # None without a connector
 
     def __bool__(self):
@@ -186,8 +186,10 @@ class Scheduler:
         """Move the head of the waiting queue into the running set, or to wait for its blocks from elsewhere."""
         self.waiting.pop()
         self.block_manager.allocate(seq, num_cached_blocks, self.num_lookahead_tokens)
-        output.num_queried_blocks += seq.num_blocks
-        output.num_cached_blocks += num_cached_blocks
+        # As in vLLM, resumed requests and a disabled prefix cache are left out.
+        if not seq.num_preemptions and self.block_manager.enable_prefix_caching:
+            output.num_queried_tokens += seq.num_tokens
+            output.num_cached_tokens += seq.num_cached_tokens
         if self.connector is not None:
             num_external_tokens, load_async = self.connector.get_num_new_matched_tokens(seq, seq.num_cached_tokens)
             if num_external_tokens:

@@ -98,7 +98,7 @@ the plateau gap, 13 piecewise sizes against 51, no longer applies.
 
 With async scheduling off, lean-vLLM awaits step k-1's tokens before scheduling
 step k. With it on, scheduling and batch preparation also run ahead of the await
-([`docs/online-serving.md`](online-serving.md#pipelined-steps)).
+([`docs/scheduling.md`](scheduling.md#async-scheduling)).
 Detokenization now runs in the API server process, outside the engine-core step
 loop, on both engines.
 

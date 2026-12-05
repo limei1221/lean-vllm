@@ -11,21 +11,23 @@ On top of [nano-vLLM](#credit), lean-vLLM adds these vLLM features:
 
 - [Online serving](docs/online-serving.md): OpenAI-compatible streaming APIs,
   a separate engine process, cancellation, and Prometheus metrics.
-- [Scheduling](lean_vllm/engine/scheduler.py): mixed chunked-prefill/decode batches,
+- [Scheduling](docs/scheduling.md): mixed chunked-prefill/decode batches,
   priority scheduling, and async CPU/GPU overlap.
-- [Execution](lean_vllm/engine/compilation.py): piecewise Inductor compilation
+- [Execution](docs/piecewise-compilation-and-cuda-graphs.md): piecewise Inductor compilation
   and CUDA graphs for prefill and mixed batches.
 - [Attention backends](docs/attention-backends.md): per-layer selection of
   PyTorch, FlashAttention-3, FlashInfer, or FlashMLA.
 - [DeepSeek models](docs/deepseek-v2.md): MLA, MoE, YaRN, Triton MoE kernels,
   and expert parallelism.
-- [Speculative decoding](lean_vllm/spec_decode/): DeepSeek-V3 MTP drafting
+- [Speculative decoding](docs/mtp-speculative-decoding.md): DeepSeek-V3 MTP drafting
   with rejection sampling.
 - [Disaggregated prefill/decode](docs/disaggregated-prefill.md): separate
   engines connected by NIXL KV-cache transfer, GPU to GPU across different
   tensor-parallel sizes, and a proxy.
+- [FP8 weights](docs/fp8-weights.md): block-quantized checkpoints such as
+  DeepSeek-V3 and Qwen3-FP8, with W8A8 Triton GEMMs and fused MoE.
 
-MTP and disaggregation have CPU checks; GPU validation is still pending.
+MTP, disaggregation and FP8 have CPU checks; GPU validation is still pending.
 
 ## Repository structure
 
@@ -62,12 +64,14 @@ print(outputs[0]["text"])
 Runs on CPU or NVIDIA CUDA. For GPU kernels, use `uv sync --extra cuda`;
 see [backend requirements](docs/attention-backends.md#installing-the-kernels).
 Supported architectures: Qwen3, DeepSeek-V2, and DeepSeek-V3. V3 is tested
-only on tiny checkpoints, not at full scale; FP8 weights are not supported.
+only on tiny checkpoints, not at full scale. Block-quantized
+[FP8 checkpoints](docs/fp8-weights.md) are supported, tested on tiny
+checkpoints only.
 
 Serve the same model through the OpenAI-compatible API:
 
 ```bash
-uv run lean-vllm serve ./models/Qwen3-0.6B --served-model-name qwen --port 8000
+uv run lean-vllm serve ./models/Qwen3-0.6B --port 8000
 ```
 
 See the [client example](example_serving.py) and

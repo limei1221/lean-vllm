@@ -1,7 +1,6 @@
 import logging
 import math
 from collections import Counter
-from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
 from functools import partial
@@ -13,11 +12,19 @@ from torch.profiler import record_function
 
 from lean_vllm.config import FULL_MODES, PIECEWISE_MODES, Config
 from lean_vllm.engine.compilation import PiecewiseBackend, compile_piecewise, mark_dynamic_tokens
+from lean_vllm.engine.cuda_graphs import (
+    capture_graph,
+    full_graph_buffers,
+    pad_to_bucket,
+    replay_full_graph,
+    smallest_fitting,
+)
 from lean_vllm.engine.input_buffers import InputBuffers
 from lean_vllm.engine.sampled_tokens import SampledTokens
 from lean_vllm.engine.sequence import Sequence
 from lean_vllm.kv_transfer import KVConnectorMetadata, KVConnectorOutput, KVOutputAggregator, create_worker_connector
 from lean_vllm.layers.attention import Attention, MLAAttention, register_layers
+from lean_vllm.layers.fp8 import Fp8Config, check_device, set_fp8_config
 from lean_vllm.layers.sampler import Sampler
 from lean_vllm.models import get_drafter_class, get_model_class
 from lean_vllm.spec_decode import RejectionSampler
@@ -65,10 +72,7 @@ def decode_query_len(lens: np.ndarray, num_speculative_tokens: int) -> int:
 
 @dataclass(slots=True)
 class InFlightDrafts:
-    """Sampled tokens, drafts, and rejection counts left on the device for the next step, indexed by sampling row.
-
-    Related vLLM state: prev_sampled_token_ids, _draft_token_ids, and valid_sampled_token_count.
-    """
+    """Sampled tokens, drafts, and rejection counts left on the device for the next step, indexed by sampling row."""
 
     next_token_ids: torch.Tensor  # each row's next token, after any accepted drafts
     draft_token_ids: torch.Tensor  # [rows, num_speculative_tokens], for the next step to verify
@@ -78,7 +82,7 @@ class InFlightDrafts:
 class ModelRunner:
     proposer: MTPProposer | None = None  # set when speculative decoding is enabled
     num_speculative_tokens = 0
-    graph_query_len = 1  # queries per row in a full decode graph: 1, or 1 + drafts when verifying
+    graph_query_len = 1  # input tokens per row in a full decode graph: one current token plus any drafts
     in_flight_drafts: InFlightDrafts | None = None  # speculative outputs from the last launched step
     decodes_latents = True  # whether every MLA backend can run decode attention on cached latents
 
@@ -111,12 +115,17 @@ class ModelRunner:
         torch.set_default_dtype(hf_config.dtype)
         torch.set_default_device(self.device)
         model_kwargs = {"enable_expert_parallel": True} if config.enable_expert_parallel else {}
-        self.model = model_cls(hf_config, **model_kwargs)
+        fp8_config = Fp8Config.from_hf_config(hf_config)
+        if fp8_config is not None:
+            check_device(self.device)
+        with set_fp8_config(fp8_config):
+            self.model = model_cls(hf_config, **model_kwargs)
         register_layers(self.model)  # attention ops need registered layers before warmup
         drafter = None
         if config.speculative is not None:
             # Keep the drafter separate so it can compile and capture graphs independently of the target model.
-            drafter = get_drafter_class(hf_config)(hf_config, config.enable_expert_parallel)
+            with set_fp8_config(fp8_config):
+                drafter = get_drafter_class(hf_config)(hf_config, config.enable_expert_parallel)
             register_layers(drafter)
         # Graph support depends on every attention backend, including the drafter's.
         layers = [module for module in self.model.modules() if isinstance(module, Attention)]
@@ -125,7 +134,8 @@ class ModelRunner:
         if rank == 0:
             counts = Counter(layer.backend.get_name() for layer in layers)
             logger.info("attention backends: %s", ", ".join(f"{name} ({n} layers)" for name, n in counts.items()))
-        self.attention_backends = list(dict.fromkeys(type(layer.backend) for layer in layers))  # replay hooks
+        # Keep each backend class once so its hook runs only once per full graph replay.
+        self.attention_backends = list(dict.fromkeys(type(layer.backend) for layer in layers))
         self.decodes_latents = all(
             layer.backend.supports_mla_decode() for layer in layers if isinstance(layer, MLAAttention)
         )
@@ -244,7 +254,7 @@ class ModelRunner:
         top_p = torch.full((num_rows,), 0.9, dtype=torch.float32)
         try:
             if self.proposer is None:
-                self.sampler(logits, temperatures)  # compiles the untruncated variant too
+                self.sampler(logits, temperatures)  # also compile sampling without top-k or top-p filtering
                 self.sampler(logits, temperatures, top_k, top_p)
             else:
                 num_draft_tokens = torch.full((num_rows,), self.num_speculative_tokens, dtype=torch.int64)
@@ -350,8 +360,8 @@ class ModelRunner:
         """Build input tensors and attention context for a batch of prompt chunks, decode rows, or both.
 
         As in vLLM's _prepare_inputs, collect sequence data on the host and use NumPy for per-token calculations.
-        On CUDA, copy host inputs through reusable pinned buffers to device buffers. Fill pending tokens
-        and drafts from the previous step's device tensors.
+        On CUDA, copy host inputs through reusable pinned buffers to device buffers. Replace pending token
+        and draft placeholders with values from the previous step's device tensors.
         """
         buffers = self.input_buffers
         buffers.begin()
@@ -374,8 +384,8 @@ class ModelRunner:
         lens, starts = lens[order], starts[order]  # in batch order
         # Sample only rows whose scheduled chunk reaches the end of their planned tokens.
         sampling = np.flatnonzero(starts[row_of] + lens[row_of] >= planned)  # in scheduler order
-        # Initially place pending rows as if the previous step accepted every draft.
-        # Correct their positions on the device unless attention planning needs exact host lengths.
+        # Initially compute positions for pending rows as if the previous step accepted every draft.
+        # Subtract rejected draft counts on the device unless attention planning needs exact lengths on the host.
         in_flight = self.in_flight_drafts
         moved = [i for i, seq in enumerate(batch) if seq.num_pending_tokens] if in_flight is not None else []
         moved_src = [self._prev_row(batch[i]) for i in moved]
@@ -456,7 +466,7 @@ class ModelRunner:
             slot_mapping=buffers.put("slot_mapping", [] if slot_mapping is None else slot_mapping, torch.int32),
             context_lens=buffers.put("context_lens", ends, torch.int32),
             block_tables=block_tables,
-            # A pure-decode batch uses every token row for sampling, so skip the logits gather.
+            # Pure decode needs logits for every input token, so skip selecting individual hidden-state rows.
             logits_indices=buffers.put("logits_indices", logits_indices, torch.int64) if is_prefill else None,
             decode_query_len=query_len,
         )
@@ -464,7 +474,8 @@ class ModelRunner:
         positions_t = buffers.put("positions", positions, torch.int64)
         all_greedy = all(temperature == 0 for temperature in row_temperatures)
         temperatures = None if all_greedy else buffers.put("temperatures", row_temperatures, torch.float32)
-        # Pass both top_k and top_p or neither. They share one sort and avoid top-k-only and top-p-only variants.
+        # Pass both top_k and top_p or neither. The filters share one sort; passing both avoids compiling
+        # separate top-k-only and top-p-only sampler variants.
         top_k = top_p = None
         if any(seq.top_k > 0 or seq.top_p < 1 for seq in sampling_rows):
             top_k = buffers.put("top_k", [seq.top_k for seq in sampling_rows], torch.int64)
@@ -536,8 +547,9 @@ class ModelRunner:
     ):
         """Adjust pending rows for drafts rejected by the previous step.
 
-        Update positions, cache slots, and key lengths on the device, as in vLLM's
-        update_num_computed_tokens_for_batch_change. Host lengths stay unchanged and remain upper bounds.
+        Subtract rejected draft counts from token positions and context lengths, then recompute cumulative
+        key lengths and cache slots on the device, as in vLLM's update_num_computed_tokens_for_batch_change.
+        Host lengths stay unchanged and remain upper bounds.
         """
         back = torch.zeros(len(context["context_lens"]), dtype=torch.int64, device=positions.device)
         rejected = in_flight.num_rejected.index_select(0, buffers.put("moved_src", moved_src, torch.int64))
@@ -585,42 +597,34 @@ class ModelRunner:
     def _replay_full(self, input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         """Replay a full-model graph for a pure-decode batch, including attention.
 
-        Use the smallest captured batch size that fits. Padding rows have zero context length and do not
-        write to the cache.
+        Use the smallest captured batch size that fits.
         """
-        num_tokens = input_ids.size(0)
-        bs = num_tokens // self.graph_query_len
-        context = get_context()
-        graph_bs = next(x for x in self.graph_bs if x >= bs)
-        graph = self.graphs[graph_bs]
-        graph_vars = self.graph_vars
-        graph_vars["input_ids"][:num_tokens] = input_ids
-        graph_vars["positions"][:num_tokens] = positions
-        graph_vars["slot_mapping"].fill_(-1)
-        graph_vars["slot_mapping"][:num_tokens] = context.slot_mapping
-        graph_vars["context_lens"].zero_()
-        graph_vars["context_lens"][:bs] = context.context_lens
-        graph_vars["block_tables"][:bs, : context.block_tables.size(1)] = context.block_tables
-        for backend in self.attention_backends:  # e.g. FlashInfer re-plans the graph's decode
-            backend.before_full_graph_replay(context, graph_bs)
-        graph.replay()
-        return graph_vars["outputs"][:num_tokens]
+        graph_bs = smallest_fitting(self.graph_bs, input_ids.size(0) // self.graph_query_len)
+        assert graph_bs is not None
+        return replay_full_graph(
+            self.graphs[graph_bs],
+            self.graph_vars,
+            get_context(),
+            graph_bs,
+            self.attention_backends,
+            input_ids=input_ids,
+            positions=positions,
+        )
 
     def _piecewise_bucket(self, num_tokens: int) -> int | None:
-        """Return the smallest fitting piecewise bucket, or None for sizes outside the captured range."""
-        bucket = next((size for size in self.piecewise_bs if size >= num_tokens), None)
+        """Return the smallest captured bucket that fits, or None below the smallest or above the largest."""
+        bucket = smallest_fitting(self.piecewise_bs, num_tokens)
         return None if bucket is None or num_tokens < self.piecewise_bs[0] else bucket
 
     def _replay_piecewise(self, input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         """Pad inputs to a piecewise bucket and replay its graphs; attention runs eagerly on unpadded token rows."""
         num_tokens = input_ids.size(0)
         bucket = self._piecewise_bucket(num_tokens)
-        buffers = self.piecewise_vars
-        buffers["input_ids"][:num_tokens] = input_ids
-        buffers["positions"][:num_tokens] = positions
-        context = get_context()
-        context.piecewise_size, context.num_actual_tokens = bucket, num_tokens
-        return self.model(buffers["input_ids"][:bucket], buffers["positions"][:bucket])[:num_tokens]
+        assert bucket is not None
+        input_ids, positions = pad_to_bucket(
+            self.piecewise_vars, bucket, get_context(), input_ids=input_ids, positions=positions
+        )
+        return self.model(input_ids, positions)[:num_tokens]
 
     def _verify(self, logits: torch.Tensor, temperatures: torch.Tensor | None) -> torch.Tensor:
         """Return accepted drafts and the next token for each sampling row, padded with -1.
@@ -671,30 +675,25 @@ class ModelRunner:
         self.graph_bs = [bs for bs in self._decode_graph_sizes() if bs * q <= config.max_num_batched_tokens]
         if not self.graph_bs:
             return
-        max_bs = self.graph_bs[-1]
-        max_num_blocks = self._max_num_blocks()
-        context_lens = torch.zeros(max_bs, dtype=torch.int32)
-        # Size FlashMLA's captured tile schedule and split-KV workspace for max_model_len tokens per row.
-        context_lens.fill_(config.max_model_len)
-        self.graph_vars = dict(
-            input_ids=torch.zeros(max_bs * q, dtype=torch.int64),
-            positions=torch.zeros(max_bs * q, dtype=torch.int64),
-            slot_mapping=torch.zeros(max_bs * q, dtype=torch.int32),
-            context_lens=context_lens,
-            block_tables=torch.zeros(max_bs, max_num_blocks, dtype=torch.int32),
-            outputs=torch.zeros(max_bs * q, hf_config.hidden_size),
+        self.graph_vars = graph_vars = full_graph_buffers(
+            self.graph_bs[-1],
+            q,
+            self._max_num_blocks(),
+            config.max_model_len,
+            hf_config.hidden_size,
+            hf_config.dtype,
+            self.device,
         )
-        graph_vars = self.graph_vars
         for bs in reversed(self.graph_bs):
             with set_context(
                 False,
                 slot_mapping=graph_vars["slot_mapping"][: bs * q],
-                context_lens=context_lens[:bs],
+                context_lens=graph_vars["context_lens"][:bs],
                 block_tables=graph_vars["block_tables"][:bs],
                 full_graph_size=bs,
             ) as context:
                 run = partial(self._full_graph_pass, context, bs * q)
-                run()  # warmup, which also plans FlashInfer
+                run()  # warm up the model and create FlashInfer plans if that backend is in use
                 # Clear the MLA schedule created during warmup so capture allocates it in the graph's pool.
                 # Otherwise the graph could keep pointers to freed memory.
                 context.mla_decode_metadata = None
@@ -710,13 +709,7 @@ class ModelRunner:
             input_ids, positions = graph_vars["input_ids"][:num_tokens], graph_vars["positions"][:num_tokens]
             graph_vars["outputs"][:num_tokens] = self.model(input_ids, positions)
 
-    @staticmethod
-    def _capture(run: Callable[[], None], pool) -> torch.cuda.CUDAGraph:
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, pool):
-            run()
-        torch.cuda.synchronize()
-        return graph
+    _capture = staticmethod(capture_graph)
 
     @torch.inference_mode()
     def capture_piecewise(self):

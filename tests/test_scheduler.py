@@ -259,7 +259,7 @@ class TestPrefixCache:
         engine.step()
         assert dict(engine.model_runner.batches[1][1])[second.request_id] == 16
         assert not engine.scheduler.block_manager.hash_to_block_id
-        assert total(engine.metrics.prefix_cache_queries) and not total(engine.metrics.prefix_cache_hits)
+        assert not total(engine.metrics.prefix_cache_queries) and not total(engine.metrics.prefix_cache_hits)
 
     def test_a_block_is_hashed_on_arrival_and_never_again(self, make_engine, monkeypatch):
         """The queue head is re-queried every step, and rehashing it is the whole cost."""

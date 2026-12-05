@@ -331,7 +331,7 @@ def test_a_read_failing_in_flight_fails_the_load_and_leaves_the_blocks_to_expire
     assert wait_for(consumers[0]) == KVConnectorOutput(failed_recving={"d-1"})
     sleep(0.05)
     assert not producers[0].get_finished()
-    monkeypatch.setenv("LEAN_VLLM_KV_ABORT_REQUEST_TIMEOUT", "0")
+    monkeypatch.setenv("LEAN_VLLM_NIXL_ABORT_REQUEST_TIMEOUT", "0")
     producers[0].start_load_kv(KVConnectorMetadata(reqs_to_send={"p-1": [4]}))  # handed over again, to expire now
     sleep(0.01)
     assert producers[0].get_finished() == KVConnectorOutput(finished_sending={"p-1"}, expired_sending={"p-1"})
