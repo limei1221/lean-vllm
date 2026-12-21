@@ -120,6 +120,14 @@ flash-mla = { git = "https://github.com/vllm-project/FlashMLA", rev = "a8f794d12
 [tool.uv.extra-build-dependencies]
 flash-mla = ["torch==2.11.0"]
 
+# CUDA 13 moved the CCCL headers (cuda/std, cub, thrust) into include/cccl. nvcc
+# finds them there, but FlashMLA's one host-compiled file, csrc/api/api.cpp, goes
+# through c++, which does not, and its setup.py adds no include dir for them. On
+# CUDA 12 the folder does not exist and the compiler skips it. CUDA outside
+# /usr/local/cuda needs CPLUS_INCLUDE_PATH set to its own include/cccl instead.
+[tool.uv.extra-build-variables]
+flash-mla = { CPLUS_INCLUDE_PATH = "/usr/local/cuda/include/cccl" }
+
 # Stated here so `uv lock` need not run that setup.py, which also wants nvcc.
 # The version must stay: without one, uv builds the package to find it.
 [[tool.uv.dependency-metadata]]
