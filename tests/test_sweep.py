@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))  # s
 
 import sweep
 
-MODEL = "/models/Qwen3-8B"
+MODEL = "~/workspace/huggingface/Qwen3-8B"
 
 
 def args(*extra: str):

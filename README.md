@@ -51,13 +51,15 @@ Requires Python 3.10–3.12 and [uv](https://docs.astral.sh/uv/).
 
 ```bash
 uv sync
-uv run hf download Qwen/Qwen3-0.6B --local-dir ./models/Qwen3-0.6B
+uv run hf download Qwen/Qwen3-0.6B --local-dir ~/workspace/huggingface/Qwen3-0.6B
 ```
 
 ```python
+import os
+
 from lean_vllm import LLM, SamplingParams
 
-llm = LLM("./models/Qwen3-0.6B", enforce_eager=True)
+llm = LLM(os.path.expanduser("~/workspace/huggingface/Qwen3-0.6B"), enforce_eager=True)
 outputs = llm.generate(["Hello, lean-vLLM."], SamplingParams(max_tokens=256))
 print(outputs[0]["text"])
 ```
@@ -72,7 +74,7 @@ checkpoints only.
 Serve the same model through the OpenAI-compatible API:
 
 ```bash
-uv run lean-vllm serve ./models/Qwen3-0.6B --port 8000
+uv run lean-vllm serve ~/workspace/huggingface/Qwen3-0.6B --port 8000
 ```
 
 See the [client example](example_serving.py) and
