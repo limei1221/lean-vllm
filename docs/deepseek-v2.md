@@ -32,6 +32,13 @@ It pins the commit vLLM builds; don't use upstream `main`, which dropped
 Hopper. Without it, MLA layers run on `flash_attn_3`, which has no full decode
 graphs.
 
+On CUDA 13, the build looks for the CCCL headers in
+`/usr/local/cuda/include/cccl`. `pyproject.toml` adds that folder to the host
+compiler's include path. If your toolkit is somewhere else and the build fails
+with `cuda/std/utility: No such file or directory`, edit the `CPLUS_INCLUDE_PATH`
+entry under `[tool.uv.extra-build-variables]` to point at your toolkit's
+`include/cccl`.
+
 `--tensor-parallel-size N` shards attention heads and expert weights. Add
 `--enable-expert-parallel` to place whole experts on each GPU instead. Both
 are tested on CPU only. Pipeline parallelism and data parallelism are not
