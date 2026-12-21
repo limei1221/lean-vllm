@@ -9,8 +9,8 @@ uv run hf download Qwen/Qwen3-8B-FP8 --local-dir ~/workspace/huggingface/Qwen3-8
 uv run lean-vllm serve ~/workspace/huggingface/Qwen3-8B-FP8
 ```
 
-**Status:** tested on CPU with tiny checkpoints only. The Triton kernels have
-not yet run on a GPU, and no real FP8 checkpoint has been served or compared
+**Status:** tested on tiny checkpoints only. The Triton kernels pass their
+tests on a CUDA 13 GPU, but no real FP8 checkpoint has been served or compared
 against vLLM.
 
 ## The format

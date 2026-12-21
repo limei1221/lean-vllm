@@ -27,7 +27,8 @@ On top of [nano-vLLM](#credit), lean-vLLM adds these vLLM features:
 - [FP8 weights](docs/fp8-weights.md): block-quantized checkpoints such as
   DeepSeek-V3 and Qwen3-FP8, with W8A8 Triton GEMMs and fused MoE.
 
-MTP, disaggregation and FP8 have CPU checks; GPU validation is still pending.
+MTP and disaggregation have CPU checks only. FP8's Triton kernels pass their
+tests on a GPU, but no real FP8 checkpoint has been served.
 
 ## Repository structure
 
