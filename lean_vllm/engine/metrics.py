@@ -1,7 +1,7 @@
 """Server-side metrics in Prometheus text format.
 
 Names mirror vLLM's under a `lean_vllm:` prefix, so one dashboard reads both. Prefix-cache counters count
-blocks, not tokens as vLLM's do, so compare only the hit rate.
+tokens, as vLLM's do.
 """
 
 import threading

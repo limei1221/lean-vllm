@@ -27,7 +27,7 @@ class FakeConfig:
     max_num_seqs: int = 8
     max_num_batched_tokens: int = 1024
     max_model_len: int = 4096
-    eos: int = EOS
+    eos_token_ids: frozenset[int] = frozenset({EOS})
     enable_chunked_prefill: bool = True
     enable_prefix_caching: bool = True
     prefix_caching_hash_algo: str = "sha256"

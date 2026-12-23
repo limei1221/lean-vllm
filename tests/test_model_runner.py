@@ -2,12 +2,18 @@
 
 import pickle
 import random
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+from torch import nn
 
 from lean_vllm.attention import TorchAttention
+from lean_vllm.config import _free_port
+from lean_vllm.engine import model_runner as model_runner_module
 from lean_vllm.engine.model_runner import ModelRunner, cudagraph_capture_sizes, decode_query_len
 from lean_vllm.engine.sequence import Sequence
 from lean_vllm.layers.attention import Attention, MLAAttention
@@ -22,6 +28,7 @@ def runner():
     runner.rank = 0
     runner.device = torch.device("cpu")
     runner.block_size = 8
+    runner.vocab_size = 100
     runner._prev_tokens = runner._prev_rows = None
     return runner
 
@@ -174,6 +181,21 @@ def test_one_row_asking_for_top_p_sends_both_for_every_row(runner):
     top_k, top_p = runner._top_k_top_p
     assert top_k.tolist() == [0, 0, 0]  # greedy drops its top_k
     assert top_p.tolist() == pytest.approx([1.0, 0.9, 1.0])
+
+
+def test_a_top_k_past_the_vocab_is_no_top_k(runner):
+    """It filters nothing, and past int64 it would raise inside the step, which kills the engine core."""
+    huge = Sequence([10, 11, 12], SamplingParams(temperature=0.5, top_k=2**63))
+    whole = Sequence([20, 21, 22], SamplingParams(temperature=0.5, top_k=100))
+    small = Sequence([30, 31, 32], SamplingParams(temperature=0.5, top_k=99))
+    for seq in (huge, whole, small):
+        seq.num_scheduled_tokens = 3
+
+    runner.prepare_batch([huge, whole])
+    assert runner._top_k_top_p == (None, None)
+
+    runner.prepare_batch([huge, whole, small])
+    assert runner._top_k_top_p[0].tolist() == [0, 0, 99]
 
 
 def test_one_query_rows_lead_the_batch_but_sample_in_the_schedulers_order(runner):
@@ -449,6 +471,39 @@ def test_recomputed_suffix_stays_prefill_across_chunks(runner, make_engine):
     assert seq.finish_reason == "length"
     assert engine.is_finished()
     assert not engine.scheduler.block_manager.used_block_ids
+
+
+class StubAttention(Attention):
+    def __init__(self):
+        nn.Module.__init__(self)
+
+    def kv_cache_shape(self, num_blocks, block_size, layout="NHD"):
+        return (num_blocks, block_size)
+
+    def bind_kv_cache(self, cache, layout):
+        self.cache = cache
+
+
+def allocate_on_rank(rank: int, port: int, out: str):
+    """Give each rank a different amount of free memory; rank 1 has the least."""
+    dist.init_process_group("gloo", init_method=f"tcp://localhost:{port}", rank=rank, world_size=2)
+    try:
+        model_runner_module.dev.kvcache_bytes = lambda device, config: [1024, 512][rank]
+        runner = ModelRunner.__new__(ModelRunner)
+        runner.rank, runner.world_size, runner.block_size = rank, 2, 8
+        runner.device, runner.model = torch.device("cpu"), StubAttention()
+        hf_config = SimpleNamespace(dtype=torch.float32)
+        runner.config = SimpleNamespace(num_kvcache_blocks=-1, kv_cache_layout="NHD", hf_config=hf_config)
+        runner.allocate_kv_cache()
+        torch.save((runner.config.num_kvcache_blocks, runner.model.cache.size(0)), f"{out}/{rank}.pt")
+    finally:
+        dist.destroy_process_group()
+
+
+def test_every_rank_allocates_the_smallest_ranks_block_count(tmp_path):
+    """The scheduler hands out rank 0's block ids, so they must exist on every rank."""
+    mp.spawn(allocate_on_rank, args=(_free_port(), str(tmp_path)), nprocs=2)
+    assert [torch.load(tmp_path / f"{rank}.pt") for rank in range(2)] == [(16, 16), (16, 16)]
 
 
 class TestDummySamplerRun:

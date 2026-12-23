@@ -49,7 +49,7 @@ class Scheduler:
     def __init__(self, config: Config):
         self.max_num_seqs = config.max_num_seqs
         self.max_num_batched_tokens = config.max_num_batched_tokens
-        self.eos = config.eos
+        self.eos_token_ids = config.eos_token_ids
         self.block_size = config.kvcache_block_size
         self.enable_chunked_prefill = config.enable_chunked_prefill
         self.long_prefill_token_threshold = config.long_prefill_token_threshold
@@ -332,8 +332,8 @@ class Scheduler:
             for token_id in new_token_ids:
                 seq.commit_token(token_id)
                 seq.num_new_tokens += 1
-                if (token_id == self.eos and not seq.ignore_eos) or token_id in seq.stop_token_ids:
-                    reason = "stop"  # ignore_eos covers the eos token only, not client stop tokens
+                if (token_id in self.eos_token_ids and not seq.ignore_eos) or token_id in seq.stop_token_ids:
+                    reason = "stop"  # ignore_eos covers the eos tokens only, not client stop tokens
                 elif seq.num_completion_tokens == seq.max_tokens:
                     reason = "length"
                 if reason is not None:

@@ -7,7 +7,7 @@ from lean_vllm.config import Config
 
 # These fields have no generated flags: model is positional; the others are loaded
 # from the checkpoint or parsed from JSON settings.
-INTERNAL = {"model", "hf_config", "eos", "kv_transfer", "speculative"}
+INTERNAL = {"model", "hf_config", "eos_token_ids", "kv_transfer", "speculative"}
 
 
 def add_engine_args(parser: argparse.ArgumentParser):

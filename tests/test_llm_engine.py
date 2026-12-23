@@ -3,8 +3,9 @@
 from types import SimpleNamespace
 
 import pytest
+from transformers import GenerationConfig
 
-from lean_vllm.engine.llm_engine import LLMEngine, validate_request
+from lean_vllm.engine.llm_engine import LLMEngine, load_eos_token_ids, validate_request
 from lean_vllm.engine.scheduler import InvalidRequest
 from lean_vllm.sampling_params import SamplingParams
 
@@ -40,6 +41,21 @@ class TestPromptValidation:
 
     def test_the_edges_of_the_vocabulary_are_accepted(self):
         check([0, VOCAB - 1])
+
+
+class TestEosTokenIds:
+    TOKENIZER = SimpleNamespace(eos_token_id=7)
+
+    @pytest.mark.parametrize("listed, expected", [([7, 9], {7, 9}), (9, {7, 9}), (None, {7})])
+    def test_the_generation_config_s_join_the_tokenizer_s(self, tmp_path, listed, expected):
+        GenerationConfig(eos_token_id=listed).save_pretrained(tmp_path)
+        assert load_eos_token_ids(str(tmp_path), self.TOKENIZER) == expected
+
+    def test_a_checkpoint_without_a_generation_config_uses_the_tokenizer_s(self, tmp_path):
+        assert load_eos_token_ids(str(tmp_path), self.TOKENIZER) == {7}
+
+    def test_neither_naming_one_leaves_none(self, tmp_path):
+        assert load_eos_token_ids(str(tmp_path), SimpleNamespace(eos_token_id=None)) == frozenset()
 
 
 class TestExit:

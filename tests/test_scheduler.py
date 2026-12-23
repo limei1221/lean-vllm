@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 import pytest
-from conftest import by_label, total
+from conftest import EOS, by_label, total
 
 from lean_vllm.engine import sequence
 from lean_vllm.engine.scheduler import DuplicateRequestId, SchedulerOutput
@@ -83,8 +83,16 @@ class TestFinishReason:
         engine.run_to_completion()
         assert seq.finish_reason == "stop"
 
+    @pytest.mark.parametrize("ignore_eos, num_tokens", [(False, 2), (True, 4)])
+    def test_every_eos_token_stops_unless_ignored(self, make_engine, ignore_eos, num_tokens):
+        """A checkpoint may list several, like Qwen3's <|im_end|> and <|endoftext|>."""
+        engine = make_engine(eos_token_ids=frozenset({EOS, 1001}))
+        seq = engine.add(prompt(8), SamplingParams(max_tokens=4, ignore_eos=ignore_eos))
+        engine.run_to_completion()
+        assert seq.num_completion_tokens == num_tokens
+
     def test_a_client_stop_token_is_honoured_even_with_ignore_eos(self, make_engine):
-        """ignore_eos covers the eos token only."""
+        """ignore_eos covers the eos tokens only."""
         engine = make_engine()
         seq = engine.add(prompt(8), SamplingParams(max_tokens=64, ignore_eos=True, stop_token_ids=[1002]))
         engine.run_to_completion()

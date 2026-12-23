@@ -90,6 +90,7 @@ class ModelRunner:
         self.config = config
         hf_config = config.hf_config
         self.block_size = config.kvcache_block_size
+        self.vocab_size = hf_config.vocab_size
         Sequence.block_size = self.block_size  # spawned workers never run LLMEngine.__init__
         self.device = dev.get_device()
         self.step_kind = "enforced"  # how the last step ran: see _step_kind
@@ -279,6 +280,11 @@ class ModelRunner:
         block_bytes = block_numel * config.hf_config.dtype.itemsize
         if config.num_kvcache_blocks <= 0:
             config.num_kvcache_blocks = dev.kvcache_bytes(self.device, config) // block_bytes
+            if self.world_size > 1:
+                # Free memory varies by rank, but the scheduler hands every rank the same block ids.
+                num_blocks = torch.tensor(config.num_kvcache_blocks, dtype=torch.int64)
+                dist.all_reduce(num_blocks, op=dist.ReduceOp.MIN)
+                config.num_kvcache_blocks = int(num_blocks)
         assert config.num_kvcache_blocks > 0, "no memory left for the kv cache"
         self.kv_cache = [
             torch.empty(layer.kv_cache_shape(config.num_kvcache_blocks, self.block_size, layout)) for layer in layers
@@ -477,8 +483,10 @@ class ModelRunner:
         # Pass both top_k and top_p or neither. The filters share one sort; passing both avoids compiling
         # separate top-k-only and top-p-only sampler variants.
         top_k = top_p = None
-        if any(seq.top_k > 0 or seq.top_p < 1 for seq in sampling_rows):
-            top_k = buffers.put("top_k", [seq.top_k for seq in sampling_rows], torch.int64)
+        # A top_k at or past the vocab size filters nothing, and a huge one would overflow the tensor.
+        top_ks = [seq.top_k if 0 < seq.top_k < self.vocab_size else 0 for seq in sampling_rows]
+        if any(top_ks) or any(seq.top_p < 1 for seq in sampling_rows):
+            top_k = buffers.put("top_k", top_ks, torch.int64)
             top_p = buffers.put("top_p", [seq.top_p for seq in sampling_rows], torch.float32)
         self._top_k_top_p = (top_k, top_p)
         if pending_dst:

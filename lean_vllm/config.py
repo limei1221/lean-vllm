@@ -44,7 +44,7 @@ class Config:
     enforce_eager: bool = False
     cudagraph_mode: str = "full_and_piecewise"  # none | full | piecewise | full_and_piecewise
     hf_config: Any = None  # the checkpoint's transformers config, loaded in __post_init__
-    eos: int = -1
+    eos_token_ids: frozenset[int] = frozenset()  # any of these ends a request
     kvcache_block_size: int = 16
     num_kvcache_blocks: int = -1
     # Allow prompt chunking and mixed prefill/decode batches; off uses whole-prompt prefill-only batches.
