@@ -186,7 +186,7 @@ async def _deltas(
             text = checker.push(output.text)
             if checker.matched:
                 engine.abort(request_id, "stop")  # ask the core to record a normal finish and release the blocks
-                yield text, "stop", num_tokens, None
+                yield text, "stop", num_tokens, output.kv_transfer_params
                 return
             if output.finished:
                 if output.finish_reason not in FINISH_REASONS:

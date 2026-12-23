@@ -11,7 +11,7 @@ from lean_vllm.engine.core_client import AsyncMPClient
 from lean_vllm.engine.exceptions import EngineDeadError
 from lean_vllm.engine.output import RequestOutput
 from lean_vllm.engine.output_processor import AsyncStream, OutputProcessor
-from lean_vllm.engine.scheduler import DuplicateRequestId
+from lean_vllm.engine.scheduler import DuplicateRequestId, InvalidRequest
 from lean_vllm.sampling_params import SamplingParams
 
 
@@ -78,7 +78,10 @@ class AsyncLLM:
             raise self._dead_error()
         # Register the stream before sending the request: outputs may arrive before this coroutine resumes.
         stream = AsyncStream()
-        self.output_processor.add_request(request_id, token_ids, sampling_params.skip_special_tokens, stream)
+        try:
+            self.output_processor.add_request(request_id, token_ids, sampling_params.skip_special_tokens, stream)
+        except OverflowError as error:  # the detokenizer holds ids as uint32; the core checks the rest
+            raise InvalidRequest("a prompt token id is outside the vocabulary") from error
         try:
             await self.engine_core.add_request_async(request_id, token_ids, sampling_params)
         except asyncio.CancelledError:

@@ -7,7 +7,7 @@ from time import perf_counter
 import torch.multiprocessing as mp
 from torch.profiler import ProfilerActivity, profile, record_function, schedule
 from tqdm.auto import tqdm
-from transformers import AutoTokenizer, PreTrainedTokenizerFast
+from transformers import AutoTokenizer, GenerationConfig, PreTrainedTokenizerFast
 
 from lean_vllm import envs
 from lean_vllm.config import Config
@@ -55,6 +55,15 @@ def load_tokenizer(model: str) -> PreTrainedTokenizerFast:
     if not isinstance(tokenizer, PreTrainedTokenizerFast):
         raise ValueError(f"{model} has no fast tokenizer (a tokenizer.json), which detokenization needs")
     return tokenizer
+
+
+def load_eos_token_ids(model: str, tokenizer: PreTrainedTokenizerFast) -> frozenset[int]:
+    """Return the tokenizer's EOS and any that generation_config.json adds, as vLLM does."""
+    listed = None
+    if os.path.isfile(os.path.join(model, "generation_config.json")):
+        listed = GenerationConfig.from_pretrained(model).eos_token_id
+    listed = listed if isinstance(listed, list) else [listed]
+    return frozenset(token_id for token_id in (tokenizer.eos_token_id, *listed) if token_id is not None)
 
 
 class _StepProfiler:
@@ -132,7 +141,7 @@ class LLMEngine:
         Sequence.enable_prefix_caching = config.enable_prefix_caching
         Sequence.hash_algo = config.prefix_caching_hash_algo
         self.tokenizer = load_tokenizer(config.model)  # before workers spawn, so a bad one fails fast
-        config.eos = self.tokenizer.eos_token_id
+        config.eos_token_ids = load_eos_token_ids(config.model, self.tokenizer)
         self.ps = []
         ctx = mp.get_context("spawn")
         for i in range(1, config.tensor_parallel_size):

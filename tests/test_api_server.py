@@ -364,6 +364,13 @@ class TestDisaggregatedPrefill:
             complete(client, kv_transfer_params={"do_remote_decode": True}).json()["kv_transfer_params"] == self.PARAMS
         )
 
+    def test_a_stop_string_on_the_last_token_still_carries_them_back(self, client, engine):
+        """Otherwise nobody reads the blocks held for the transfer, and they wait out their timeout."""
+        engine.pieces, engine.kv_transfer_params = ["Hello"], self.PARAMS
+        body = complete(client, max_tokens=1, stop="Hel", kv_transfer_params={"do_remote_decode": True}).json()
+        assert body["choices"][0]["finish_reason"] == "stop"
+        assert body["kv_transfer_params"] == self.PARAMS
+
     def test_a_chat_reply_carries_them_too(self, client, engine):
         engine.kv_transfer_params = self.PARAMS
         response = client.post(

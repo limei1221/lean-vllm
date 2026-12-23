@@ -13,10 +13,13 @@ import pytest
 pytest.importorskip("zmq", reason="the serve extra is not installed")
 
 from conftest import FakeConfig, FakeLLMEngine, FakeModelRunner, asyncio_test, by_label, observed, total
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from transformers import PreTrainedTokenizerFast
 
 from lean_vllm.engine.async_llm import AsyncLLM
 from lean_vllm.engine.exceptions import EngineDeadError
-from lean_vllm.engine.scheduler import DuplicateRequestId
+from lean_vllm.engine.scheduler import DuplicateRequestId, InvalidRequest
 from lean_vllm.engine.sequence import Sequence
 from lean_vllm.sampling_params import SamplingParams
 
@@ -351,6 +354,16 @@ class TestAdmission:
         outputs = await asyncio.wait_for(read_second(), 1)
         assert sum(len(output.token_ids) for output in outputs) == 2
         assert outputs[-1].finish_reason == "length"
+
+    @asyncio_test
+    async def test_token_ids_the_detokenizer_cannot_hold_are_refused(self, make_async_engine):
+        """The detokenizer sees them before the core's validation does."""
+        engine = make_async_engine()
+        engine.output_processor.tokenizer = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(WordLevel({"a": 0})))
+        for token_id in (-1, 2**32):
+            with pytest.raises(InvalidRequest, match="vocabulary"):
+                await engine.add_request([0, token_id], FOREVER)
+        assert not engine.output_processor.request_states
 
     @asyncio_test
     async def test_a_duplicate_id_is_refused_without_disturbing_the_original(self, make_async_engine):
