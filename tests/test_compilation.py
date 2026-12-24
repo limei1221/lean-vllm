@@ -5,10 +5,10 @@ from contextlib import nullcontext
 import pytest
 import torch
 import torch.distributed as dist
+from conftest import batch_of
 from transformers import DeepseekV2Config, Qwen3Config
 
 from lean_vllm.engine.compilation import Piece, compile_piecewise, mark_dynamic_tokens, weak_ref
-from lean_vllm.engine.model_runner import ModelRunner
 from lean_vllm.engine.sequence import Sequence
 from lean_vllm.layers.attention import register_layers
 from lean_vllm.layers.fp8 import FP8_DTYPE, Fp8Config, set_fp8_config
@@ -79,22 +79,12 @@ def model(request, process_group, monkeypatch):
     reset_context()
 
 
-@pytest.fixture
-def runner():
-    runner = ModelRunner.__new__(ModelRunner)
-    runner.rank = 0
-    runner.device = torch.device("cpu")
-    runner.block_size = 16
-    runner._prev_tokens = runner._prev_rows = None
-    return runner
-
-
-def prompt(runner, num_tokens: int) -> dict:
+def prompt(num_tokens: int) -> dict:
     """The context of one fresh prompt, with no cache, as warmup runs it."""
     seq = Sequence(torch.randint(0, 128, (num_tokens,)).tolist())
     seq.num_scheduled_tokens = num_tokens
-    input_ids, positions, _, context = runner.prepare_batch([seq])
-    return dict(input_ids=input_ids, positions=positions, context=context)
+    batch = batch_of([seq], block_size=16)
+    return dict(input_ids=batch.input_ids, positions=batch.positions, context=batch.context)
 
 
 @torch.inference_mode()
@@ -105,15 +95,15 @@ def forward(model, input_ids, positions, context, traces=False, **extra) -> torc
         return model(input_ids, positions)
 
 
-def test_the_graph_splits_into_one_piece_per_stretch_between_attention_ops(model, runner):
+def test_the_graph_splits_into_one_piece_per_stretch_between_attention_ops(model):
     backend = compile_piecewise(model)
-    forward(model, **prompt(runner, 5), traces=True)
+    forward(model, **prompt(5), traces=True)
     assert len(backend.pieces) == len(model.model.layers) + 1
 
 
-def test_the_compiled_model_matches_eager_at_every_size_from_one_compile(model, runner):
+def test_the_compiled_model_matches_eager_at_every_size_from_one_compile(model):
     """Size 1 included: the trace must not have specialized on the size it saw first."""
-    steps = [prompt(runner, n) for n in (7, 1, 2, 13)]
+    steps = [prompt(n) for n in (7, 1, 2, 13)]
     want = [forward(model, **step) for step in steps]
     backend = compile_piecewise(model)
 
@@ -124,9 +114,9 @@ def test_the_compiled_model_matches_eager_at_every_size_from_one_compile(model, 
         torch.testing.assert_close(g, w, rtol=1e-4, atol=1e-4)
 
 
-def test_a_padded_step_matches_the_unpadded_one(model, runner):
+def test_a_padded_step_matches_the_unpadded_one(model):
     """What a piecewise replay runs: the bucket's rows through the pieces, the real rows through attention."""
-    step = prompt(runner, 5)
+    step = prompt(5)
     want = forward(model, **step)
     compile_piecewise(model)
     padded_ids = torch.cat([step["input_ids"], torch.randint(0, 128, (3,))])

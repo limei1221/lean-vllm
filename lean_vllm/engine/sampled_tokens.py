@@ -32,10 +32,6 @@ class SampledTokens:
         self._event = torch.cuda.Event(blocking=True)
         self._event.record(stream)
 
-    def device_tokens(self) -> torch.Tensor:
-        """Return the original tensor so the next step can use it without a host round trip."""
-        return self._device_tokens
-
     def tolist(self) -> list:
         """Return and cache the tokens as a Python list.
 

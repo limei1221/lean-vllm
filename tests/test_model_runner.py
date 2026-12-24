@@ -1,21 +1,20 @@
-"""Batch preparation on CPU, including the sequence state sent to TP workers."""
+"""ModelRunner without a model: capture sizes, graph choice, warmup and cache allocation, and recomputed batches."""
 
-import pickle
-import random
 from types import SimpleNamespace
 
-import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from conftest import batch_of
 from torch import nn
 
 from lean_vllm.attention import TorchAttention
 from lean_vllm.config import _free_port
 from lean_vllm.engine import model_runner as model_runner_module
-from lean_vllm.engine.model_runner import ModelRunner, cudagraph_capture_sizes, decode_query_len
-from lean_vllm.engine.sequence import Sequence
+from lean_vllm.engine.model_runner import ModelRunner, cudagraph_capture_sizes
+from lean_vllm.engine.request_state import RequestState
+from lean_vllm.engine.step_input import NewRequest, StepInput
 from lean_vllm.layers.attention import Attention, MLAAttention
 from lean_vllm.sampling_params import SamplingParams
 from lean_vllm.utils.context import Context, get_context
@@ -23,228 +22,35 @@ from lean_vllm.utils.context import Context, get_context
 
 @pytest.fixture
 def runner():
-    # Skip model loading and process-group startup; exercise real batch preparation.
+    # Skip model loading and process-group startup.
     runner = ModelRunner.__new__(ModelRunner)
     runner.rank = 0
     runner.device = torch.device("cpu")
     runner.block_size = 8
-    runner.vocab_size = 100
-    runner._prev_tokens = runner._prev_rows = None
+    runner.state = RequestState(8, 16, 0, vocab_size=100, device=runner.device)
     return runner
 
 
-@pytest.mark.parametrize("rank", [0, 1])
-@pytest.mark.parametrize("decode", [False, True])
-def test_batch_preparation_on_tensor_parallel_ranks(runner, rank, decode):
-    seq = Sequence([10, 11, 12], SamplingParams(temperature=0.5))
-    seq.num_scheduled_tokens = 3
-    if decode:
-        seq.append_token(13)
-        seq.num_cached_tokens = 3
-        seq.num_scheduled_tokens = 1
-        seq.is_prefill = False
-    runner.rank = rank
-    if rank:
-        seq = pickle.loads(pickle.dumps(seq))
-
-    ids, positions, temperatures, context = runner.prepare_batch([seq])
-
-    assert ids.tolist() == ([13] if decode else [10, 11, 12])
-    assert positions.tolist() == ([3] if decode else [0, 1, 2])
-    assert context["is_prefill"] == (not decode)
-    if decode:
-        assert context["logits_indices"] is None
-    else:
-        assert context["logits_indices"].tolist() == [2]
-    assert temperatures.tolist() == [0.5]  # every rank samples
-
-
-def test_run_returns_tokens_that_are_not_yet_fetched(runner, make_engine):
-    """The engine awaits them later, so run() must not block on the device."""
-    from lean_vllm.engine.sampled_tokens import SampledTokens
-
-    engine = make_engine()
-    engine.add([10, 11, 12], SamplingParams(temperature=0.0))
-    scheduled = engine.scheduler.schedule().scheduled
-    runner.sampler = lambda logits, temperatures, top_k, top_p: torch.tensor([42], dtype=torch.int64)
-    runner.run_model = lambda ids, positions, is_prefill: torch.zeros(len(ids), 8)
-    runner.step_kind = "enforced"
-
-    pending = runner.run(scheduled)
-
-    assert isinstance(pending, SampledTokens)
-    assert pending.tolist() == [42]
-
-
-def test_a_pending_row_takes_its_input_from_the_previous_tokens(runner):
-    """Its token was sampled by a step still in flight, so the host value is stale."""
-    from lean_vllm.engine.sampled_tokens import SampledTokens
-
-    seq = Sequence([10, 11, 12], SamplingParams(temperature=0.0))
-    seq.num_cached_tokens, seq.num_scheduled_tokens, seq.is_prefill = 3, 1, False
-    seq.reserve_token()
-    runner._prev_tokens = SampledTokens(torch.tensor([77], dtype=torch.int64), torch.device("cpu"))
-    runner._prev_rows = {seq.seq_id: 0}
-
-    ids, positions, temperatures, context = runner.prepare_batch([seq])
-
-    assert ids.tolist() == [77]
-    assert positions.tolist() == [3]
-
-
-def test_the_fast_path_slices_a_previous_tensor_with_extra_rows(runner):
-    """A request can finish between steps, so the previous tensor may outgrow this one."""
-    from lean_vllm.engine.sampled_tokens import SampledTokens
-
-    seq1 = Sequence([10, 11, 12], SamplingParams(temperature=0.0))
-    seq1.num_cached_tokens, seq1.num_scheduled_tokens, seq1.is_prefill = 3, 1, False
-    seq1.reserve_token()
-    seq2 = Sequence([20, 21, 22], SamplingParams(temperature=0.0))
-    seq2.num_cached_tokens, seq2.num_scheduled_tokens, seq2.is_prefill = 3, 1, False
-    seq2.reserve_token()
-    runner._prev_tokens = SampledTokens(torch.tensor([77, 88, 99], dtype=torch.int64), torch.device("cpu"))
-    runner._prev_rows = {seq1.seq_id: 0, seq2.seq_id: 1}
-
-    ids, positions, temperatures, context = runner.prepare_batch([seq1, seq2])
-
-    assert ids.tolist() == [77, 88]
-
-
-def test_a_reordered_mapping_takes_the_general_path(runner):
-    """Rows need not line up with the previous tensor, so each looks up its own index."""
-    from lean_vllm.engine.sampled_tokens import SampledTokens
-
-    seq1 = Sequence([10, 11, 12], SamplingParams(temperature=0.0))
-    seq1.num_cached_tokens, seq1.num_scheduled_tokens, seq1.is_prefill = 3, 1, False
-    seq1.reserve_token()
-    seq2 = Sequence([20, 21, 22], SamplingParams(temperature=0.0))
-    seq2.num_cached_tokens, seq2.num_scheduled_tokens, seq2.is_prefill = 3, 1, False
-    seq2.reserve_token()
-    runner._prev_tokens = SampledTokens(torch.tensor([77, 88], dtype=torch.int64), torch.device("cpu"))
-    runner._prev_rows = {seq1.seq_id: 1, seq2.seq_id: 0}
-
-    ids, positions, temperatures, context = runner.prepare_batch([seq1, seq2])
-
-    assert ids.tolist() == [88, 77]
-
-
-def test_a_prefill_row_with_a_pending_token_is_refused(runner):
-    """It would slice token_ids for a value that has not been sampled."""
-    seq = Sequence([10, 11, 12], SamplingParams())
-    seq.num_scheduled_tokens = 3
-    seq.reserve_token()
-    with pytest.raises(AssertionError, match="pending"):
-        runner.prepare_batch([seq])
-
-
-def test_a_pending_row_with_no_previous_row_is_refused(runner):
-    """Every reserved token must be covered, or the batch silently uses a stale id."""
-    seq = Sequence([10, 11, 12], SamplingParams())
-    seq.num_cached_tokens, seq.num_scheduled_tokens, seq.is_prefill = 3, 1, False
-    seq.reserve_token()
-    runner._prev_tokens = runner._prev_rows = None
-    with pytest.raises(AssertionError, match="pending"):
-        runner.prepare_batch([seq])
-
-
-def test_an_all_greedy_batch_sends_no_temperatures(runner):
-    """None is the sampler's fast path, and one transfer the step does not make."""
-    seq = Sequence([10, 11, 12], SamplingParams(temperature=0.0))
-    seq.append_token(13)
-    seq.num_cached_tokens, seq.num_scheduled_tokens, seq.is_prefill = 3, 1, False
-
-    _, _, temperatures, _ = runner.prepare_batch([seq])
-
-    assert temperatures is None
-
-
-def test_a_batch_with_no_truncation_sends_no_top_k_or_top_p(runner):
-    """The sort they need costs a vocab's worth per row, so a batch that asks for neither skips it."""
-    seq = Sequence([10, 11, 12], SamplingParams(temperature=0.5))
-    seq.num_scheduled_tokens = 3
-
-    runner.prepare_batch([seq])
-
-    assert runner._top_k_top_p == (None, None)
-
-
-def test_one_row_asking_for_top_p_sends_both_for_every_row(runner):
-    """Both or neither, so the compiled sampler has no variant warmup missed."""
-    plain = Sequence([10, 11, 12], SamplingParams(temperature=0.5))
-    nucleus = Sequence([20, 21, 22], SamplingParams(temperature=0.5, top_p=0.9))
-    greedy = Sequence([30, 31, 32], SamplingParams(temperature=0, top_k=5))
-    for seq in (plain, nucleus, greedy):
-        seq.num_scheduled_tokens = 3
-
-    runner.prepare_batch([plain, nucleus, greedy])
-
-    top_k, top_p = runner._top_k_top_p
-    assert top_k.tolist() == [0, 0, 0]  # greedy drops its top_k
-    assert top_p.tolist() == pytest.approx([1.0, 0.9, 1.0])
-
-
-def test_a_top_k_past_the_vocab_is_no_top_k(runner):
-    """It filters nothing, and past int64 it would raise inside the step, which kills the engine core."""
-    huge = Sequence([10, 11, 12], SamplingParams(temperature=0.5, top_k=2**63))
-    whole = Sequence([20, 21, 22], SamplingParams(temperature=0.5, top_k=100))
-    small = Sequence([30, 31, 32], SamplingParams(temperature=0.5, top_k=99))
-    for seq in (huge, whole, small):
-        seq.num_scheduled_tokens = 3
-
-    runner.prepare_batch([huge, whole])
-    assert runner._top_k_top_p == (None, None)
-
-    runner.prepare_batch([huge, whole, small])
-    assert runner._top_k_top_p[0].tolist() == [0, 0, 99]
-
-
-def test_one_query_rows_lead_the_batch_but_sample_in_the_schedulers_order(runner):
-    """A splitting backend slices decode rows off the front; the scheduler reads tokens back by its own order."""
-    prompt = Sequence([10, 11, 12], SamplingParams(temperature=0.5))
-    prompt.num_scheduled_tokens = 3
-    decoding = Sequence([20, 21], SamplingParams(temperature=0.25))
-    decoding.append_token(22)
-    decoding.num_cached_tokens, decoding.num_scheduled_tokens, decoding.is_prefill = 2, 1, False
-    decoding.block_table = prompt.block_table = [0]  # any table, so the batch carries one
-
-    ids, positions, temperatures, context = runner.prepare_batch([prompt, decoding])
-
-    assert ids.tolist() == [22, 10, 11, 12]
-    assert positions.tolist() == [2, 0, 1, 2]
-    assert context["cu_seqlens_q_host"] == [0, 1, 4]
-    assert context["logits_indices"].tolist() == [3, 0]
-    assert temperatures.tolist() == [0.5, 0.25]
-    assert runner._sampling_rows == [prompt, decoding]
-
-
-@pytest.mark.parametrize("decodes_latents", [True, False], ids=["latents", "expanded"])
-def test_rows_verifying_as_many_drafts_decode_whole_when_latents_are_attended(runner, decodes_latents):
-    """MLA decodes them in one call, every token samples, and a full graph can hold them.
-    A backend that expands latents prefills them, and rows of other lengths split."""
-    runner.num_speculative_tokens = 2
-    runner.decodes_latents = decodes_latents
-    rows = []
-    for i in range(2):
-        seq = Sequence([10 + i, 20 + i])
-        seq.append_token(30 + i)
-        seq.num_cached_tokens, seq.num_scheduled_tokens, seq.is_prefill = 2, 3, False
-        seq.spec_token_ids = [40 + i, 50 + i]
-        seq.block_table = [i]
-        rows.append(seq)
-
-    _, _, _, context = runner.prepare_batch(rows)
-    assert context["is_prefill"] is not decodes_latents
-    assert (context["logits_indices"] is None) is decodes_latents
-
-    rows[1].spec_token_ids, rows[1].num_scheduled_tokens = [41], 2
-    _, _, _, context = runner.prepare_batch(rows)
-    assert context["is_prefill"]
+def test_sampling_takes_the_cheapest_path_the_batch_allows(runner, monkeypatch):
+    """All greedy needs no temperatures, and without top-k or top-p no sort. Requests outside the batch don't count."""
+    calls = []
+    monkeypatch.setattr(
+        model_runner_module, "sample", lambda logits, rows, positions, *params: calls.append(params) or rows
+    )
+    params = [dict(temperature=0.0), dict(temperature=0.5), dict(temperature=0.5, top_p=0.9)]
+    for i, kwargs in enumerate(params):
+        step = StepInput.dummy(1, 3)
+        step.new[0] = NewRequest(step.seq_ids[0], [10, 11, 12], 0, **kwargs)
+        runner._sample(torch.zeros(1, 100), runner._prepare(step))
+        temperatures, _, top_k, top_p = calls[-1]
+        assert (temperatures is None) == (i == 0)
+        assert (top_k is None) == (top_p is None) == (i < 2)
+        runner.state.rows[i] = runner.state.rows.pop(-1)  # it stays, under another id
+        runner.state.token_ids[i] = runner.state.token_ids.pop(-1)
 
 
 def test_a_failed_step_leaves_no_context_behind(runner):
     """The next step, or a graph capture, must not read this one's layout."""
-    seq = Sequence([10, 11, 12], SamplingParams())
-    seq.num_scheduled_tokens = 3
 
     def explode(input_ids, positions, is_prefill):
         assert get_context().is_prefill
@@ -252,7 +58,7 @@ def test_a_failed_step_leaves_no_context_behind(runner):
 
     runner.run_model = explode
     with pytest.raises(RuntimeError, match="boom"):
-        runner.run([seq])
+        runner.run(StepInput.dummy(1, 3))
     assert get_context() == Context()
 
 
@@ -404,7 +210,7 @@ class TestFullCudagraphSupport:
 
 
 @pytest.mark.parametrize("chunked", [False, True])
-def test_preemption_recomputes_the_generated_suffix(runner, make_engine, chunked):
+def test_preemption_recomputes_the_generated_suffix(make_engine, chunked):
     engine = make_engine(num_kvcache_blocks=6, enable_chunked_prefill=chunked)
     first = engine.add(list(range(13)), SamplingParams(max_tokens=16, ignore_eos=True))
     second = engine.add(list(range(100, 108)), SamplingParams(max_tokens=16, ignore_eos=True))
@@ -420,13 +226,12 @@ def test_preemption_recomputes_the_generated_suffix(runner, make_engine, chunked
     assert second.num_tokens == 20
 
     scheduled = engine.scheduler.schedule().scheduled
-    ids, positions, temperatures, context = runner.prepare_batch(scheduled)
+    batch = batch_of(scheduled, block_size=8)
 
-    assert context["is_prefill"]
-    assert ids.tolist() == [1108, 1109, 1110, 1111]
-    assert positions.tolist() == [16, 17, 18, 19]
-    assert context["logits_indices"].tolist() == [3]
-    assert temperatures.tolist() == [1.0]
+    assert batch.context["is_prefill"]
+    assert batch.input_ids.tolist() == [1108, 1109, 1110, 1111]
+    assert batch.positions.tolist() == [16, 17, 18, 19]
+    assert batch.context["logits_indices"].tolist() == [3]
     rows = engine.scheduler.advance(scheduled)
     stepped = engine.scheduler.reconcile(rows, [1112])
     assert stepped == [second]
@@ -437,7 +242,7 @@ def test_preemption_recomputes_the_generated_suffix(runner, make_engine, chunked
     assert not engine.scheduler.block_manager.used_block_ids
 
 
-def test_recomputed_suffix_stays_prefill_across_chunks(runner, make_engine):
+def test_recomputed_suffix_stays_prefill_across_chunks(make_engine):
     engine = make_engine(num_kvcache_blocks=2, max_num_batched_tokens=2)
     seq = engine.add([10, 11], SamplingParams(max_tokens=8, ignore_eos=True))
     # A requeued sequence retains generated tokens, but may have no cached prefix.
@@ -454,15 +259,13 @@ def test_recomputed_suffix_stays_prefill_across_chunks(runner, make_engine):
     ]:
         scheduled = engine.scheduler.schedule().scheduled
         assert scheduled == [seq]
-        ids, positions, temperatures, context = runner.prepare_batch(scheduled)
-        assert context["is_prefill"]
-        assert ids.tolist() == expected_ids
-        assert positions.tolist() == expected_positions
+        batch = batch_of(scheduled, block_size=8)
+        assert batch.context["is_prefill"]
+        assert batch.input_ids.tolist() == expected_ids
+        assert batch.positions.tolist() == expected_positions
         assert len(seq.block_table) == 2  # replay uses the blocks reserved at admission
         last = expected_positions == [8]
-        # None until the chunk that samples: no row asks for a temperature before it.
-        assert (temperatures.tolist() if last else temperatures) == ([1.0] if last else None)
-        assert context["logits_indices"].tolist() == ([0] if last else [])
+        assert batch.context["logits_indices"].tolist() == ([0] if last else [])
         rows = engine.scheduler.advance(scheduled)
         stepped = engine.scheduler.reconcile(rows, [27] if last else [])
         assert stepped == ([seq] if last else [])
@@ -510,142 +313,34 @@ class TestDummySamplerRun:
     """Warmup must reach the peak of sampling one row per sequence."""
 
     @pytest.fixture
-    def sampling_runner(self, runner):
-        from types import SimpleNamespace
-
+    def sampled(self, runner, monkeypatch):
+        """What sample() is called with: the logits' shape, then its other arguments."""
         runner.config = SimpleNamespace(
             max_num_seqs=6, max_num_batched_tokens=1024, hf_config=SimpleNamespace(hidden_size=8)
         )
         runner.model = SimpleNamespace(compute_logits=lambda hidden: torch.zeros(hidden.size(0), 32))
-        runner.sampled = []
-        runner.sampler = lambda logits, temperatures, *top_k_top_p: runner.sampled.append(
-            (logits.shape, temperatures, top_k_top_p)
-        )
-        return runner
+        calls = []
+        monkeypatch.setattr(model_runner_module, "sample", lambda logits, *args: calls.append((logits.shape, *args)))
+        return calls
 
-    def test_it_samples_one_row_per_sequence_off_the_greedy_path(self, sampling_runner):
-        sampling_runner._dummy_sampler_run()
-        (shape, temperatures, _), _ = sampling_runner.sampled
-        assert shape == (6, 32)
-        assert (temperatures > 0).all()
-
-    def test_it_warms_up_with_and_without_top_k_and_top_p(self, sampling_runner):
-        """Each is a compiled variant, and the truncated one also holds the sort's memory."""
-        sampling_runner._dummy_sampler_run()
-        (_, _, plain), (_, _, (top_k, top_p)) = sampling_runner.sampled
-        assert plain == ()
+    def test_it_samples_off_the_greedy_path_with_and_without_top_k_and_top_p(self, runner, sampled):
+        """Each compiles its own kernel, and the truncated one also holds the sort's memory."""
+        runner._dummy_sampler_run()
+        (shape, _, _, temperatures, _), (_, _, _, _, _, top_k, top_p) = sampled
+        assert shape == (6, 32) and (temperatures > 0).all()
         assert (top_k == 31).all() and (top_p < 1).all()
 
-    def test_a_token_budget_under_max_num_seqs_caps_the_rows(self, sampling_runner):
-        sampling_runner.config.max_num_batched_tokens = 4
-        sampling_runner._dummy_sampler_run()
-        assert sampling_runner.sampled[0][0] == (4, 32)
+    def test_drafts_add_rows_up_to_the_token_budget(self, runner, sampled):
+        runner.num_speculative_tokens = 2
+        runner._dummy_sampler_run()
+        runner.config.max_num_batched_tokens = 4
+        runner._dummy_sampler_run()
+        assert [shape for shape, *_ in sampled[::2]] == [(18, 32), (4, 32)]
 
-    def test_every_rank_samples(self, sampling_runner):
-        sampling_runner.rank = 1
-        sampling_runner._dummy_sampler_run()
-        assert sampling_runner.sampled
-
-    def test_running_out_of_memory_names_the_knobs(self, sampling_runner):
-        def oom(logits, temperatures, *top_k_top_p):
+    def test_running_out_of_memory_names_the_knobs(self, runner, sampled, monkeypatch):
+        def oom(*args):
             raise torch.OutOfMemoryError("CUDA out of memory")
 
-        sampling_runner.sampler = oom
+        monkeypatch.setattr(model_runner_module, "sample", oom)
         with pytest.raises(RuntimeError, match="lower max_num_seqs or gpu_memory_utilization"):
-            sampling_runner._dummy_sampler_run()
-
-
-def decodes_first(seqs: list[Sequence], num_speculative_tokens: int = 0) -> list[Sequence]:
-    """prepare_batch's row order: rows of decode_query_len first, scheduler order kept within each group."""
-    query_len = decode_query_len(np.array([seq.num_scheduled_tokens for seq in seqs]), num_speculative_tokens)
-    return sorted(seqs, key=lambda seq: seq.num_scheduled_tokens != query_len)
-
-
-def reference_batch(seqs: list[Sequence], block_size: int) -> dict:
-    """The per-token loops prepare_batch replaced, kept as its oracle; pending tokens aside."""
-    out = dict(input_ids=[], positions=[], slot_mapping=[], cu_seqlens_q=[0], cu_seqlens_k=[0], context_lens=[])
-    last_tokens = {}
-    for seq in decodes_first(seqs):
-        start, end = seq.num_cached_tokens, seq.num_cached_tokens + seq.num_scheduled_tokens
-        out["input_ids"] += seq[start:end] if seq.is_prefill else [seq.last_token]
-        out["positions"] += range(start, end)
-        out["cu_seqlens_q"].append(out["cu_seqlens_q"][-1] + seq.num_scheduled_tokens)
-        out["cu_seqlens_k"].append(out["cu_seqlens_k"][-1] + end)
-        out["context_lens"].append(end)
-        if end == seq.num_planned_tokens:
-            last_tokens[id(seq)] = out["cu_seqlens_q"][-1] - 1
-        if seq.block_table:
-            out["slot_mapping"] += [
-                seq.block_table[p // block_size] * block_size + p % block_size for p in range(start, end)
-            ]
-    sampling = [seq for seq in seqs if id(seq) in last_tokens]
-    out["logits_indices"] = [last_tokens[id(seq)] for seq in sampling]
-    temperatures = [seq.temperature for seq in sampling]
-    out["temperatures"] = None if all(t == 0 for t in temperatures) else temperatures
-    tables = [seq.block_table for seq in decodes_first(seqs)]
-    width = max(map(len, tables))
-    out["block_tables"] = [table + [-1] * (width - len(table)) for table in tables] if width else None
-    return out
-
-
-def random_batch(rng, block_size: int, with_tables: bool = True) -> list[Sequence]:
-    """Decodes, cold prompts, resumed chunks and prefix-cache hits, in the scheduler's shuffled order."""
-    next_block = iter(rng.sample(range(10_000), 2_000))  # scattered, so a wrong page lookup shows
-    seqs = []
-    for _ in range(rng.randint(1, 24)):
-        kind = rng.choice(["decode", "prompt", "chunk"])
-        prompt = [rng.randrange(1000) for _ in range(rng.randint(1, 90))]
-        seq = Sequence(prompt, SamplingParams(temperature=rng.choice([0, 0, 0.7])))
-        if kind == "decode":
-            seq.append_token(rng.randrange(1000))
-            seq.num_cached_tokens, seq.num_scheduled_tokens, seq.is_prefill = len(prompt), 1, False
-        else:
-            seq.num_cached_tokens = rng.randrange(len(prompt)) if kind == "chunk" else 0
-            seq.num_scheduled_tokens = rng.randint(1, len(prompt) - seq.num_cached_tokens)
-        if with_tables:
-            end = seq.num_cached_tokens + seq.num_scheduled_tokens
-            seq.block_table = [next(next_block) for _ in range((end + block_size - 1) // block_size)]
-        seqs.append(seq)
-    return seqs
-
-
-DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])  # cuda stages through pinned buffers
-
-
-@pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("rank", [0, 1])
-def test_the_numpy_batch_matches_the_per_token_loops(runner, device, rank):
-    """Twenty random steps through one runner, so on cuda each overwrites the last one's buffers."""
-    runner.rank, runner.device = rank, torch.device(device)
-    rng = random.Random(rank)
-    for step in range(20):
-        seqs = random_batch(rng, runner.block_size, with_tables=step % 5 != 0)  # every fifth is warmup-like
-        check_batch(runner, seqs, reference_batch(seqs, runner.block_size))
-
-
-def check_batch(runner, seqs: list[Sequence], want: dict):
-    ids, positions, temperatures, context = runner.prepare_batch(seqs)
-
-    assert ids.tolist() == want["input_ids"]
-    assert positions.tolist() == want["positions"]
-    for key in ("cu_seqlens_q", "cu_seqlens_k", "context_lens", "slot_mapping"):
-        assert context[key].tolist() == want[key], key
-    assert context["cu_seqlens_q_host"] == want["cu_seqlens_q"]
-    assert context["cu_seqlens_k_host"] == want["cu_seqlens_k"]
-    assert context["max_seqlen_q"] == max(b - a for a, b in zip(want["cu_seqlens_q"], want["cu_seqlens_q"][1:]))
-    assert context["max_seqlen_k"] == max(want["context_lens"])
-    if context["is_prefill"]:
-        assert context["logits_indices"].tolist() == want["logits_indices"]
-    else:
-        assert context["logits_indices"] is None and want["logits_indices"] == list(range(len(seqs)))
-    assert (
-        context["block_tables"] is None
-        if want["block_tables"] is None
-        else context["block_tables"].tolist() == want["block_tables"]
-    )
-    assert (temperatures is None) == (want["temperatures"] is None)
-    if temperatures is not None:
-        assert temperatures.tolist() == pytest.approx(want["temperatures"])
-    assert runner._sampling_rows == [
-        seq for seq in seqs if seq.num_cached_tokens + seq.num_scheduled_tokens == seq.num_planned_tokens
-    ]
+            runner._dummy_sampler_run()

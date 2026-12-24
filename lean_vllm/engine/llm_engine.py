@@ -18,6 +18,7 @@ from lean_vllm.engine.output_processor import OutputProcessor
 from lean_vllm.engine.sampled_tokens import SampledTokens
 from lean_vllm.engine.scheduler import InvalidRequest, LaunchedRow, Scheduler, SchedulerOutput
 from lean_vllm.engine.sequence import Sequence
+from lean_vllm.engine.step_input import StepInputBuilder
 from lean_vllm.kv_transfer import KVTransferConfig, check_kv_transfer_params
 from lean_vllm.sampling_params import SamplingParams
 from lean_vllm.spec_decode import split_sampled
@@ -149,6 +150,7 @@ class LLMEngine:
             process.start()
             self.ps.append(process)
         self.model_runner = ModelRunner(config, 0)
+        self.step_inputs = StepInputBuilder(config.seed)
         self.scheduler = Scheduler(config)
         self.metrics = Metrics()
         self.output_processor = OutputProcessor(self.tokenizer) if detokenize else None
@@ -231,7 +233,7 @@ class LLMEngine:
                 self.metrics.record_kv_transfer(kv_output)
         if output:
             with record_function("launch"):
-                pending = self.model_runner.call("run", output.scheduled)
+                pending = self.model_runner.call("run", self.step_inputs.build(output))
                 rows = self.scheduler.advance(output.scheduled)
             self.in_flight = _InFlight(output, rows, pending)
         return output

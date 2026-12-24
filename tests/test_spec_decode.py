@@ -1,4 +1,4 @@
-"""Speculative decoding without a model: the rejection sampler, the scheduler's drafts, and the config."""
+"""Speculative decoding without a model: draft verification, the scheduler's drafts, and the config."""
 
 import json
 from itertools import count
@@ -10,48 +10,44 @@ from conftest import EOS, FakeConfig, FakeEngine, FakeModelRunner, FakeSampledTo
 from lean_vllm.config import Config
 from lean_vllm.engine.block_manager import BlockManager
 from lean_vllm.engine.sequence import Sequence
+from lean_vllm.layers.sampler import sample
 from lean_vllm.sampling_params import SamplingParams
-from lean_vllm.spec_decode import RejectionSampler, SpeculativeConfig
+from lean_vllm.spec_decode import SpeculativeConfig, verify_drafts
 
 WRONG_DRAFT = 3
 
 
-def logits_for(tokens: list[int], vocab: int = 8) -> torch.Tensor:
-    """One logits row per token, each with that token as its argmax."""
-    logits = torch.zeros(len(tokens), vocab)
-    logits[torch.arange(len(tokens)), torch.tensor(tokens)] = 5.0
-    return logits
+class TestVerifyDrafts:
+    def verify(self, sampled: list[list[int]], drafts: list[list[int]]):
+        """Each row's sampled tokens, one per draft it verifies and one more, and the drafts its state holds."""
+        rows = torch.tensor([i for i, row in enumerate(sampled) for _ in row], dtype=torch.int64)
+        columns = torch.tensor([j for row in sampled for j in range(len(row))], dtype=torch.int64)
+        flat = torch.tensor([t for row in sampled for t in row], dtype=torch.int64)
+        num_drafts = torch.tensor([len(row) - 1 for row in sampled], dtype=torch.int64)
+        drafts_t = torch.tensor(drafts, dtype=torch.int64).view(len(sampled), 2)
+        return [x.tolist() for x in verify_drafts(flat, rows, columns, drafts_t, num_drafts)]
 
+    def test_drafts_are_kept_up_to_the_first_miss(self):
+        tokens, num_accepted, last = self.verify([[4, 6, 1], [5, 0, 3], [8, 7, 2]], [[4, 7], [5, 0], [9, 7]])
+        assert tokens == [[4, 6, -1], [5, 0, 3], [8, -1, -1]]
+        assert num_accepted == [1, 2, 0] and last == [6, 3, 8]
 
-class TestRejectionSampler:
-    def sample(self, argmaxes: list[list[int]], drafts: list[list[int]], temperatures=None, k: int = 2):
-        """Each row's target argmax at its draft positions and its bonus position, and its drafts."""
-        logits = logits_for([t for row in argmaxes for t in row])
-        draft_ids = torch.tensor([t for row in drafts for t in row], dtype=torch.int64)
-        counts = torch.tensor([len(row) for row in drafts])
-        return RejectionSampler()(logits, draft_ids, counts, temperatures, k).tolist()
+    def test_a_draft_the_step_did_not_run_is_never_kept(self):
+        """State holds k drafts, but near max_tokens a row runs fewer; its next token may equal one it left out."""
+        assert self.verify([[4, 7], [5]], [[4, 7], [5, 0]]) == [[[4, 7, -1], [5, -1, -1]], [1, 0], [7, 5]]
 
-    def test_greedy_keeps_drafts_up_to_the_first_miss_then_takes_the_target(self):
-        out = self.sample(
-            argmaxes=[[4, 6, 1], [2], [5, 0, 3]],
-            drafts=[[4, 7], [], [5, 0]],
-        )
-        assert out == [[4, 6, -1], [2, -1, -1], [5, 0, 3]]
-
-    def test_a_greedy_row_among_sampled_ones_stays_greedy(self):
-        temperatures = torch.tensor([0.0, 1.0])
-        out = self.sample(argmaxes=[[4, 6, 1], [2, 2, 2]], drafts=[[4, 7], [2, 2]], temperatures=temperatures)
-        assert out[0] == [4, 6, -1]
-        assert len([t for t in out[1] if t >= 0]) >= 1
+    def test_a_step_that_samples_nothing(self):
+        assert self.verify([], []) == [[], [], []]
 
     def test_sampled_tokens_follow_the_target_whatever_the_drafts(self):
         """Leviathan et al.: verifying a draft leaves each position's distribution the target's."""
-        torch.manual_seed(0)
         num_rows, k = 40000, 2
         p = torch.tensor([[0.1, 0.5, 0.15, 0.25], [0.4, 0.1, 0.3, 0.2], [0.25, 0.25, 0.25, 0.25]])
-        logits = p.log().repeat(num_rows, 1)
-        drafts = torch.tensor([1, 2]).repeat(num_rows)  # the first a likely token, the second an unlikely one
-        out = RejectionSampler()(logits, drafts, torch.full((num_rows,), k), torch.ones(num_rows), k)
+        rows = torch.arange(num_rows).repeat_interleave(k + 1)
+        columns = torch.arange(k + 1).repeat(num_rows)
+        sampled = sample(p.log().repeat(num_rows, 1), rows, columns, torch.ones(num_rows), torch.arange(num_rows))
+        drafts = torch.tensor([1, 2]).repeat(num_rows, 1)  # the first a likely token, the second an unlikely one
+        out, _, _ = verify_drafts(sampled, rows, columns, drafts, torch.full((num_rows,), k))
 
         first = torch.bincount(out[:, 0], minlength=4) / num_rows
         torch.testing.assert_close(first, p[0], atol=0.01, rtol=0)
@@ -62,31 +58,6 @@ class TestRejectionSampler:
         # A row that keeps both drafts samples its bonus token from the last position.
         both = kept & (out[:, 1] == 2)
         assert (out[both, 2] >= 0).all() and (out[~both, 2] == -1).all()
-
-    def test_top_k_one_keeps_a_draft_only_if_it_is_the_argmax(self):
-        """With the target cut to its argmax, a sampled row verifies as a greedy one."""
-        temperatures, top_k = torch.ones(2), torch.ones(2, dtype=torch.int64)
-        logits = logits_for([4, 6, 1, 2, 2, 2])
-        drafts = torch.tensor([4, 7, 2, 2])
-        out = RejectionSampler()(logits, drafts, torch.tensor([2, 2]), temperatures, 2, top_k, None).tolist()
-        assert out == [[4, 6, -1], [2, 2, 2]]
-
-    def test_a_draft_outside_the_top_p_is_always_rejected(self):
-        torch.manual_seed(0)
-        num_rows = 1000
-        p = torch.tensor([0.6, 0.3, 0.1])
-        logits = p.log().repeat(2 * num_rows, 1)  # each row's draft position and bonus position
-        out = RejectionSampler()(
-            logits,
-            torch.full((num_rows,), 2),  # the 0.1 token, outside the top 0.7
-            torch.ones(num_rows, dtype=torch.int64),
-            torch.ones(num_rows),
-            1,
-            None,
-            torch.full((num_rows,), 0.7),
-        )
-        assert set(out[:, 0].tolist()) == {0, 1}
-        assert (out[:, 1] == -1).all()
 
 
 class FakeDraftingRunner(FakeModelRunner):

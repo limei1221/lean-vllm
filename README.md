@@ -15,6 +15,8 @@ On top of [nano-vLLM](#credit), lean-vLLM adds these vLLM features:
   priority scheduling, and async CPU/GPU overlap.
 - [Execution](docs/piecewise-compilation-and-cuda-graphs.md): piecewise Inductor compilation
   and CUDA graphs for prefill and mixed batches.
+- [Model runner](docs/model-runner.md): vLLM's Model Runner V2 design, with request
+  state on the GPU, and Triton input preparation and sampling.
 - [Attention backends](docs/attention-backends.md): per-layer selection of
   PyTorch, FlashAttention-3, FlashInfer, or FlashMLA.
 - [DeepSeek models](docs/deepseek-v2.md): MLA, MoE, YaRN, Triton MoE kernels,
@@ -27,8 +29,8 @@ On top of [nano-vLLM](#credit), lean-vLLM adds these vLLM features:
 - [FP8 weights](docs/fp8-weights.md): block-quantized checkpoints such as
   DeepSeek-V3 and Qwen3-FP8, with W8A8 Triton GEMMs and fused MoE.
 
-MTP and disaggregation have CPU checks only. FP8's Triton kernels pass their
-tests on a GPU, but no real FP8 checkpoint has been served.
+The model runner, MTP and disaggregation have CPU checks only. FP8's Triton
+kernels pass their tests on a GPU, but no real FP8 checkpoint has been served.
 
 ## Repository structure
 
@@ -83,7 +85,8 @@ See the [client example](example_serving.py) and
 ## Benchmarks
 
 Latest recorded results: 17 October 2026, one H100 80 GB, vLLM 0.26.0,
-1,000 requests per point, async scheduling enabled on both engines.
+1,000 requests per point, async scheduling enabled on both engines. They predate
+the current [model runner](docs/model-runner.md).
 
 ![Qwen3-8B: completed requests per second and median time per output token versus offered load](assets/benchmarks/qwen3-8b.png)
 

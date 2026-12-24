@@ -36,7 +36,7 @@ class SequenceStatus(Enum):
 
 
 class Sequence:
-    # Shared settings, set once from Config, since warmup and TP workers build Sequences without a Config.
+    # Shared settings, set once from Config.
     block_size = 16
     enable_prefix_caching = True
     hash_algo = "sha256"
@@ -50,7 +50,6 @@ class Sequence:
         self.request_id = request_id if request_id is not None else f"req-{self.seq_id}"
         self.status = SequenceStatus.WAITING
         self.token_ids = token_ids.copy()
-        self.last_token = token_ids[-1]
         self.num_tokens = len(self.token_ids)
         self.num_prompt_tokens = len(token_ids)
         self.num_cached_tokens = 0
@@ -133,7 +132,6 @@ class Sequence:
     def commit_token(self, token_id: int):
         assert self.num_pending_tokens, "commit_token without a reservation"
         self.token_ids.append(token_id)
-        self.last_token = token_id
         self.num_tokens += 1
         self.num_pending_tokens -= 1
         self._extend_block_hashes()
@@ -156,45 +154,3 @@ class Sequence:
             first_token_time=self.first_token_time,
             finish_time=self.finish_time,
         )
-
-    def __getstate__(self):
-        last_state = self.last_token if not self.is_prefill else self.token_ids
-        return (
-            self.seq_id,
-            self.temperature,
-            self.top_k,
-            self.top_p,
-            self.num_tokens,
-            self.num_prompt_tokens,
-            self.num_cached_tokens,
-            self.num_scheduled_tokens,
-            self.num_pending_tokens,
-            self.is_prefill,
-            self.block_table,
-            self.spec_token_ids,
-            last_state,
-        )
-
-    def __setstate__(self, state):
-        (
-            self.seq_id,
-            self.temperature,
-            self.top_k,
-            self.top_p,
-            self.num_tokens,
-            self.num_prompt_tokens,
-            self.num_cached_tokens,
-            self.num_scheduled_tokens,
-            self.num_pending_tokens,
-            self.is_prefill,
-            self.block_table,
-            self.spec_token_ids,
-            last_state,
-        ) = state
-        if isinstance(last_state, list):
-            self.token_ids = last_state
-            self.last_token = self.token_ids[-1]
-        else:
-            # Unpickling a decode sequence on a TP worker: only the last token is sent.
-            self.token_ids = []
-            self.last_token = last_state

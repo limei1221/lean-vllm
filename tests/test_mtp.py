@@ -18,6 +18,7 @@ from tokenizers.pre_tokenizers import WhitespaceSplit
 from transformers import DeepseekV3Config, PreTrainedTokenizerFast
 from transformers import DeepseekV3ForCausalLM as HFDeepseekV3ForCausalLM
 
+from lean_vllm.engine import model_runner
 from lean_vllm.engine.compilation import Piece
 from lean_vllm.layers.attention import MLAAttention
 from lean_vllm.sampling_params import SamplingParams
@@ -121,7 +122,7 @@ def make_engine(checkpoint, monkeypatch):
             kwargs["speculative_config"] = json.dumps(
                 {"method": "mtp", "num_speculative_tokens": num_speculative_tokens}
             )
-        engines.append(LLMEngine(checkpoint, **ENGINE_ARGS, **kwargs))
+        engines.append(LLMEngine(checkpoint, **{**ENGINE_ARGS, **kwargs}))
         return engines[-1]
 
     yield make
@@ -216,18 +217,18 @@ def reference_drafts(engine, token_ids: list[int], k: int) -> list[int]:
     return drafts
 
 
-def keep_drafts_at_random(logits, draft_token_ids, num_draft_tokens, temperatures, max_num_drafts, top_k, top_p):
-    """Stands in for the rejection sampler: random weights would keep almost no draft.
+def keep_drafts_at_random(sampled, sampling_rows, columns, draft_token_ids, num_draft_tokens):
+    """Stands in for verify_drafts: random weights would keep almost no draft.
     Each row keeps a random number of its drafts, then the target's token after them."""
-    generator = torch.Generator().manual_seed(len(draft_token_ids) * 1000 + logits.size(0))
-    output = torch.full((num_draft_tokens.numel(), max_num_drafts + 1), -1, dtype=torch.int64)
-    first_draft = first_logits = 0
-    for row, n in enumerate(num_draft_tokens.tolist()):
-        kept = int(torch.randint(0, n + 1, (), generator=generator))
-        output[row, :kept] = draft_token_ids[first_draft : first_draft + kept]
-        output[row, kept] = logits[first_logits + kept].argmax()
-        first_draft, first_logits = first_draft + n, first_logits + n + 1
-    return output
+    generator = torch.Generator().manual_seed(sampled.numel())
+    num_rows, k = draft_token_ids.shape
+    output = torch.full((num_rows, k + 1), -1, dtype=torch.int64)
+    kept = [int(torch.randint(0, n + 1, (), generator=generator)) for n in num_draft_tokens.tolist()]
+    for row, n in enumerate(kept):
+        output[row, :n] = draft_token_ids[row, :n]
+        output[row, n] = sampled[(sampling_rows == row) & (columns == n)]
+    num_accepted = torch.tensor(kept, dtype=torch.int64)
+    return output, num_accepted, output.gather(1, num_accepted.unsqueeze(1)).squeeze(1)
 
 
 class ReplayedPass:
@@ -267,7 +268,7 @@ def test_the_drafts_are_those_of_one_pass_over_the_sequence(
     k = 2
     engine = make_engine(k, async_scheduling=async_scheduling)
     runner = engine.model_runner
-    monkeypatch.setattr(runner, "rejection_sampler", keep_drafts_at_random)
+    monkeypatch.setattr(model_runner, "verify_drafts", keep_drafts_at_random)
     if not decode_latents:
         for module in [*runner.model.modules(), *runner.proposer.drafter.modules()]:
             if isinstance(module, MLAAttention):
@@ -321,7 +322,7 @@ def test_the_compiled_first_pass_drafts_as_the_eager_one(make_engine, monkeypatc
     k = 2
     engine = make_engine(k, async_scheduling=True)
     runner = engine.model_runner
-    monkeypatch.setattr(runner, "rejection_sampler", keep_drafts_at_random)
+    monkeypatch.setattr(model_runner, "verify_drafts", keep_drafts_at_random)
     sizes = []
 
     def run_piece(piece, *args):
@@ -372,3 +373,22 @@ def test_tensor_parallel_ranks_sample_together(make_engine, num_speculative_toke
     """Every rank samples with the same seed; a rank that drew other tokens would feed its next step wrong ones."""
     want = generate(make_engine(num_speculative_tokens), temperature=0.7)
     assert generate(make_engine(num_speculative_tokens, tensor_parallel_size=2), temperature=0.7) == want
+
+
+def test_sampling_draws_the_same_tokens_with_and_without_drafts(make_engine):
+    """Noise depends on the request and the position, so neither drafts, batch size nor preemption changes a token."""
+    want = generate(make_engine(), temperature=0.7)
+    for k, kwargs in ((2, {}), (0, dict(max_num_seqs=2)), (3, dict(num_kvcache_blocks=9))):
+        engine = make_engine(k, **kwargs)
+        assert generate(engine, temperature=0.7) == want, kwargs
+        assert bool(total(engine.metrics.preemptions)) == ("num_kvcache_blocks" in kwargs)
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True], ids=["sync", "async"])
+def test_a_request_may_fill_the_context(make_engine, async_scheduling):
+    """Drafts past the last token still need slots, in the block table's last columns."""
+    engine = make_engine(3, async_scheduling=async_scheduling)
+    predict_the_target(engine)  # keeps every draft
+    max_tokens = 256 - len(PROMPTS[1])
+    (tokens,) = generate(engine, [PROMPTS[1]], max_tokens=max_tokens)
+    assert len(tokens) == max_tokens

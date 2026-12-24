@@ -23,6 +23,8 @@ class SchedulerOutput:
     num_queried_tokens: int = 0  # prefix cache, counted at admission
     num_cached_tokens: int = 0
     kv_connector_metadata: KVConnectorMetadata | None = None  # None without a connector
+    # Sequences finished or preempted since the last nonempty step; the ranks free their rows.
+    released_seq_ids: list[int] = field(default_factory=list)
 
     def __bool__(self):
         return bool(self.scheduled)
@@ -66,6 +68,7 @@ class Scheduler:
         self.waiting = SchedulingPolicy.create(config.scheduling_policy)
         self.running: deque[Sequence] = deque()
         self.seqs: dict[str, Sequence] = {}  # live requests, for abort
+        self.released_seq_ids: list[int] = []  # finished or preempted, not yet reported in a SchedulerOutput
         self.connector = create_scheduler_connector(config) if config.kv_transfer is not None else None
         self.recving: dict[str, Sequence] = {}  # admitted, their blocks loading from a prefill instance
         self.sending: dict[str, Sequence] = {}  # finished, their blocks held for a decode instance to read
@@ -101,7 +104,7 @@ class Scheduler:
         if not self.enable_chunked_prefill:
             output = self._schedule_whole_prompts()
             if output:
-                return self._with_connector_meta(output)  # prefill-only step
+                return self._finalize(output)  # prefill-only step
             dropped = output.dropped  # no prefill work; keep dropped requests so they receive a final response
         output = SchedulerOutput(dropped=dropped)
         budget = self.max_num_batched_tokens
@@ -147,7 +150,7 @@ class Scheduler:
                     break
                 budget -= self._admit(seq, num_cached_blocks, budget, output)
 
-        return self._with_connector_meta(output)
+        return self._finalize(output)
 
     def _schedule_whole_prompts(self) -> SchedulerOutput:
         """Chunked prefill disabled: whole prompts only, and never mixed with decode."""
@@ -257,9 +260,12 @@ class Scheduler:
         seq.spec_token_ids = []
         self.block_manager.deallocate(seq)
         self.waiting.requeue(seq)
+        self.released_seq_ids.append(seq.seq_id)
         output.preempted.append(seq)
 
-    def _with_connector_meta(self, output: SchedulerOutput) -> SchedulerOutput:
+    def _finalize(self, output: SchedulerOutput) -> SchedulerOutput:
+        if output:  # an empty step never reaches the runner
+            output.released_seq_ids, self.released_seq_ids = self.released_seq_ids, []
         if self.connector is not None:
             output.kv_connector_metadata = self.connector.build_connector_meta()
         return output
@@ -268,6 +274,7 @@ class Scheduler:
         seq.status = SequenceStatus.FINISHED
         seq.finish_reason = reason
         seq.finish_time = perf_counter()
+        self.released_seq_ids.append(seq.seq_id)
 
     def _drop(self, seq: Sequence, reason: str, output: SchedulerOutput | None = None):
         self._finish(seq, reason)

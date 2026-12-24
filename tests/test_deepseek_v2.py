@@ -1,19 +1,18 @@
 """DeepSeek-V2 and V3 (MLA, MoE, YaRN) against transformers on a tiny random checkpoint, fp32 on the torch backend.
 
-Paged steps go through the runner's real batch preparation, so mixed batches are compared too.
+Paged steps go through real batch preparation, so mixed batches are compared too.
 """
 
 import pytest
 import torch
 import torch.distributed as dist
+from conftest import batch_of, batch_order
 from safetensors.torch import save_file
-from test_model_runner import decodes_first
 from transformers import DeepseekV2Config, DeepseekV3Config
 from transformers import DeepseekV2ForCausalLM as HFDeepseekV2ForCausalLM
 from transformers import DeepseekV3ForCausalLM as HFDeepseekV3ForCausalLM
 
 from lean_vllm.attention import TorchAttention
-from lean_vllm.engine.model_runner import ModelRunner
 from lean_vllm.engine.sequence import Sequence
 from lean_vllm.layers.attention import MLAAttention, plan_context_chunks, register_layers
 from lean_vllm.layers.moe import torch_select_experts
@@ -107,16 +106,6 @@ def models(request, process_group, tmp_path_factory):
     return reference, model
 
 
-@pytest.fixture
-def runner():
-    runner = ModelRunner.__new__(ModelRunner)
-    runner.rank = 0
-    runner.device = torch.device("cpu")
-    runner.block_size = BLOCK_SIZE
-    runner._prev_tokens = runner._prev_rows = None
-    return runner
-
-
 def reference_logits(reference, tokens: list[int]) -> torch.Tensor:
     with torch.no_grad():
         return reference(torch.tensor([tokens])).logits[0]
@@ -131,23 +120,23 @@ def row(tokens: list[int], num_cached: int, num_new: int, block_table: list[int]
     return seq
 
 
-def step(runner, model, seqs: list[Sequence]) -> list[torch.Tensor]:
+def step(model, seqs: list[Sequence], num_speculative_tokens: int = 0) -> list[torch.Tensor]:
     """Logits at every scheduled position, split by row."""
     register_layers(model)  # the op finds layers by name, and each config's model reuses the names
-    input_ids, positions, _, context = runner.prepare_batch(seqs)
-    context["logits_indices"] = None
-    with torch.inference_mode(), set_context(**context):
-        logits = model.compute_logits(model(input_ids, positions))
-    batch = decodes_first(seqs, runner.num_speculative_tokens)  # the batch's row order, decodes first
-    by_row = dict(zip(map(id, batch), logits.split([seq.num_scheduled_tokens for seq in batch])))
+    batch = batch_of(seqs, BLOCK_SIZE, num_speculative_tokens)
+    batch.context["logits_indices"] = None
+    with torch.inference_mode(), set_context(**batch.context):
+        logits = model.compute_logits(model(batch.input_ids, batch.positions))
+    ordered = batch_order(seqs, num_speculative_tokens)
+    by_row = dict(zip(map(id, ordered), logits.split([seq.num_scheduled_tokens for seq in ordered])))
     return [by_row[id(seq)] for seq in seqs]
 
 
-def test_a_prompt_matches_transformers(models, runner):
+def test_a_prompt_matches_transformers(models):
     reference, model = models
     tokens = torch.randint(0, 128, (13,)).tolist()
 
-    (logits,) = step(runner, model, [row(tokens, 0, len(tokens), block_table=[])])
+    (logits,) = step(model, [row(tokens, 0, len(tokens), block_table=[])])
 
     torch.testing.assert_close(logits, reference_logits(reference, tokens), rtol=1e-4, atol=1e-4)
 
@@ -156,7 +145,7 @@ def test_a_prompt_matches_transformers(models, runner):
 @pytest.mark.parametrize("max_context_chunk", [64, 4], ids=["one_chunk", "split_rows"])
 # Pure decode attends the latents through mla_decode, or expands them as other steps do.
 @pytest.mark.parametrize("latent_decode", [True, False], ids=["latent_decode", "expanded_decode"])
-def test_paged_steps_match_transformers(models, runner, max_context_chunk, latent_decode, monkeypatch):
+def test_paged_steps_match_transformers(models, max_context_chunk, latent_decode, monkeypatch):
     """Chunks, a cold prompt beside a resumed one, pure decode, then decode mixed with a prompt."""
     monkeypatch.setattr(TorchAttention, "supports_mla_decode", staticmethod(lambda: latent_decode))
     reference, model = models
@@ -178,7 +167,7 @@ def test_paged_steps_match_transformers(models, runner, max_context_chunk, laten
     ]
     for rows in steps:
         seqs = [seq for seq, _ in rows]
-        for (seq, want), got in zip(rows, step(runner, model, seqs)):
+        for (seq, want), got in zip(rows, step(model, seqs)):
             start = seq.num_cached_tokens
             torch.testing.assert_close(got, want[start : start + seq.num_scheduled_tokens], rtol=1e-4, atol=1e-4)
 
@@ -195,10 +184,10 @@ def test_context_chunks_split_long_rows_and_skip_empty_ones():
 
 
 @pytest.mark.parametrize("latent_decode", [True, False])
-def test_mixed_rows_keep_latent_decode_and_original_order(models, runner, monkeypatch, latent_decode):
+def test_mixed_rows_keep_latent_decode_and_original_order(models, monkeypatch, latent_decode):
     """Decode must not expand its history when interleaved with resumed and cold prompts.
 
-    The runner moves one-query rows first, and a one-token prompt is one of them.
+    prepare_batch moves one-query rows first, and a one-token prompt is one of them.
     """
     reference, model = models
     monkeypatch.setattr(TorchAttention, "supports_mla_decode", staticmethod(lambda: latent_decode))
@@ -208,7 +197,7 @@ def test_mixed_rows_keep_latent_decode_and_original_order(models, runner, monkey
         layer.max_context_chunk = 4
     a, b, c, d = (torch.randint(0, 128, (n,)).tolist() for n in (10, 7, 8, 1))
     tables = [[5, 2, 9], [7, 0], [3, 8], [6]]
-    step(runner, model, [row(a, 0, 9, tables[0]), row(b, 0, 6, tables[1]), row(c, 0, 6, tables[2])])
+    step(model, [row(a, 0, 9, tables[0]), row(b, 0, 6, tables[1]), row(c, 0, 6, tables[2])])
     decoded = []
     original = TorchAttention.mla_decode
 
@@ -232,7 +221,7 @@ def test_mixed_rows_keep_latent_decode_and_original_order(models, runner, monkey
         row(d, 0, 1, tables[3]),
         row(b, 6, 1, tables[1], decode=True),
     ]
-    for seq, tokens, got in zip(seqs, [c, a, d, b], step(runner, model, seqs)):
+    for seq, tokens, got in zip(seqs, [c, a, d, b], step(model, seqs)):
         want = reference_logits(reference, tokens)[seq.num_cached_tokens :]
         torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-4)
     assert decoded == ([[10, 1, 7]] * len(layers) if latent_decode else [])
@@ -241,17 +230,16 @@ def test_mixed_rows_keep_latent_decode_and_original_order(models, runner, monkey
         assert sum(expanded) == 8 * len(layers)
 
 
-def test_rows_verifying_drafts_decode_their_latents(models, runner, monkeypatch):
+def test_rows_verifying_drafts_decode_their_latents(models, monkeypatch):
     """Rows of 1 + drafts queries attend the latents through mla_decode; rows of other lengths and prompts
     expand beside them."""
     reference, model = models
-    runner.num_speculative_tokens = 2
     layers = [module for module in model.modules() if isinstance(module, MLAAttention)]
     for layer in layers:
         layer.bind_kv_cache(torch.zeros(*layer.kv_cache_shape(NUM_BLOCKS, BLOCK_SIZE)))
     a, b, c, d = (torch.randint(0, 128, (n,)).tolist() for n in (12, 9, 10, 6))
     tables = [[5, 2, 9], [7, 0, 11], [3, 8, 12], [6, 13]]
-    step(runner, model, [row(a, 0, 9, tables[0]), row(b, 0, 6, tables[1]), row(c, 0, 8, tables[2])])
+    step(model, [row(a, 0, 9, tables[0]), row(b, 0, 6, tables[1]), row(c, 0, 8, tables[2])], num_speculative_tokens=2)
     decoded = []
     original = TorchAttention.mla_decode
 
@@ -266,7 +254,7 @@ def test_rows_verifying_drafts_decode_their_latents(models, runner, monkeypatch)
         row(d, 0, 6, tables[3]),
         verify_row(b, 6, 3, tables[1]),
     ]
-    for seq, tokens, got in zip(seqs, [c, a, d, b], step(runner, model, seqs)):
+    for seq, tokens, got in zip(seqs, [c, a, d, b], step(model, seqs, num_speculative_tokens=2)):
         want = reference_logits(reference, tokens)[
             seq.num_cached_tokens : seq.num_cached_tokens + seq.num_scheduled_tokens
         ]

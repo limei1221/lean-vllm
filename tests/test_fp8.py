@@ -11,7 +11,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from safetensors.torch import load_file, save_file
-from test_deepseek_v2 import row, runner, step, tiny_config  # noqa: F401
+from test_deepseek_v2 import row, step, tiny_config
 from torch import nn
 from transformers import AutoConfig, Qwen3Config
 from transformers import DeepseekV3ForCausalLM as HFDeepseekV3ForCausalLM
@@ -339,7 +339,7 @@ def unrounded(x: torch.Tensor, group_size: int) -> tuple[torch.Tensor, torch.Ten
 
 
 @pytest.mark.parametrize("name", list(MODELS))
-def test_an_fp8_checkpoint_matches_its_dequantized_weights(name, process_group, runner, tmp_path, monkeypatch):  # noqa: F811
+def test_an_fp8_checkpoint_matches_its_dequantized_weights(name, process_group, tmp_path, monkeypatch):
     """Ours on the fp8 checkpoint against transformers on the weights it dequantizes to.
 
     With activations left unrounded, the only difference is where the dequantization happens, so they agree to
@@ -378,7 +378,7 @@ def test_an_fp8_checkpoint_matches_its_dequantized_weights(name, process_group, 
     assert projections and all(param.dtype == FP8_DTYPE for param in projections)
 
     tokens = torch.randint(0, 128, (13,)).tolist()
-    (logits,) = step(runner, model, [row(tokens, 0, len(tokens), block_table=[])])
+    (logits,) = step(model, [row(tokens, 0, len(tokens), block_table=[])])
     with torch.no_grad():
         want = reference(torch.tensor([tokens])).logits[0]
     torch.testing.assert_close(logits, want, rtol=1e-4, atol=1e-4)
