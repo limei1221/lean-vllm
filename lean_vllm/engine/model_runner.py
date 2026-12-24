@@ -1,11 +1,9 @@
 import logging
 import math
 from collections import Counter
-from dataclasses import dataclass
 from datetime import timedelta
 from functools import partial
 
-import numpy as np
 import torch
 import torch.distributed as dist
 from torch.profiler import record_function
@@ -19,16 +17,17 @@ from lean_vllm.engine.cuda_graphs import (
     replay_full_graph,
     smallest_fitting,
 )
-from lean_vllm.engine.input_buffers import InputBuffers
+from lean_vllm.engine.input_batch import InputBatch, prepare_batch
+from lean_vllm.engine.request_state import RequestState
 from lean_vllm.engine.sampled_tokens import SampledTokens
-from lean_vllm.engine.sequence import Sequence
+from lean_vllm.engine.step_input import StepInput
 from lean_vllm.kv_transfer import KVConnectorMetadata, KVConnectorOutput, KVOutputAggregator, create_worker_connector
 from lean_vllm.layers.attention import Attention, MLAAttention, register_layers
 from lean_vllm.layers.fp8 import Fp8Config, check_device, set_fp8_config
-from lean_vllm.layers.sampler import Sampler
+from lean_vllm.layers.sampler import sample
 from lean_vllm.models import get_drafter_class, get_model_class
-from lean_vllm.spec_decode import RejectionSampler
-from lean_vllm.spec_decode.mtp_proposer import DraftInputs, MTPProposer
+from lean_vllm.spec_decode import verify_drafts
+from lean_vllm.spec_decode.mtp_proposer import MTPProposer
 from lean_vllm.utils import device as dev
 from lean_vllm.utils.context import Context, get_context, set_context, use_context
 from lean_vllm.utils.loader import load_model
@@ -55,35 +54,15 @@ def cudagraph_capture_sizes(max_num_seqs: int, max_num_batched_tokens: int) -> l
     return sorted(set(sizes))
 
 
-def decode_query_len(lens: np.ndarray, num_speculative_tokens: int) -> int:
-    """Choose one query length for MLA decode, which requires the same length for every row in a call.
-
-    Use the most common length at or below 1 + num_speculative_tokens. Choose the shorter length on ties,
-    or 1 if no length qualifies.
-    """
-    short = lens[lens <= 1 + num_speculative_tokens]
-    if not short.size:
-        return 1
-
-    counts = np.bincount(short)
-    most_common_length = np.argmax(counts)
-    return int(most_common_length)
-
-
-@dataclass(slots=True)
-class InFlightDrafts:
-    """Sampled tokens, drafts, and rejection counts left on the device for the next step, indexed by sampling row."""
-
-    next_token_ids: torch.Tensor  # each row's next token, after any accepted drafts
-    draft_token_ids: torch.Tensor  # [rows, num_speculative_tokens], for the next step to verify
-    num_rejected: torch.Tensor  # rejected drafts per row; subtract these counts from the next step's positions
-
-
 class ModelRunner:
+    """Run the model on one rank, after vLLM's Model Runner V2. See docs/model-runner.md.
+
+    Request state stays on the device, and each step is queued without waiting for the one before.
+    """
+
     proposer: MTPProposer | None = None  # set when speculative decoding is enabled
     num_speculative_tokens = 0
     graph_query_len = 1  # input tokens per row in a full decode graph: one current token plus any drafts
-    in_flight_drafts: InFlightDrafts | None = None  # speculative outputs from the last launched step
     decodes_latents = True  # whether every MLA backend can run decode attention on cached latents
 
     def __init__(self, config: Config, rank: int):
@@ -91,11 +70,8 @@ class ModelRunner:
         hf_config = config.hf_config
         self.block_size = config.kvcache_block_size
         self.vocab_size = hf_config.vocab_size
-        Sequence.block_size = self.block_size  # spawned workers never run LLMEngine.__init__
         self.device = dev.get_device()
         self.step_kind = "enforced"  # how the last step ran: see _step_kind
-        self._prev_tokens: SampledTokens | None = None  # tokens from the last launched step, if any
-        self._prev_rows: dict[int, int] | None = None  # seq_id -> sampling row in _prev_tokens
         model_cls = get_model_class(hf_config)
         self.graph_bs: list[int] = []  # captured full graph sizes, in sequence rows
         self.piecewise_bs: list[int] = []  # captured piecewise graph sizes, in tokens
@@ -161,7 +137,6 @@ class ModelRunner:
         load_model(self.model, config.model)
         if self.cudagraph_mode != "none":
             self.compile_model()
-        self.sampler = Sampler()
         if drafter is not None:
             assert config.speculative is not None
             for module in drafter.modules():
@@ -169,7 +144,6 @@ class ModelRunner:
                     module.max_context_chunk = config.max_num_batched_tokens
             load_model(drafter, config.model)
             self.num_speculative_tokens = config.speculative.num_speculative_tokens
-            self.rejection_sampler = RejectionSampler()
             self.proposer = MTPProposer(
                 drafter,
                 self.model.model.embed_tokens,
@@ -198,8 +172,6 @@ class ModelRunner:
             self.capture_piecewise()
         torch.set_default_device("cpu")
         torch.set_default_dtype(default_dtype)
-        # Reset the seed after warmup and capture so every rank's samplers start from the same state.
-        torch.manual_seed(config.seed)
 
         if self.world_size > 1 and rank > 0:
             self.loop()
@@ -225,44 +197,55 @@ class ModelRunner:
         self.compile_backend = compile_piecewise(self.model, self.graph_pool)
 
     def warmup_model(self):
+        # Allocated before warmup, so that the KV-cache budget leaves room for it.
+        self.state = RequestState(
+            # With async scheduling, finished requests hold rows until their last tokens reach the host.
+            num_rows=2 * self.config.max_num_seqs,
+            max_num_blocks=self._max_num_blocks(),
+            num_speculative_tokens=self.num_speculative_tokens,
+            vocab_size=self.vocab_size,
+            device=self.device,
+        )
         dev.empty_cache(self.device)
         dev.reset_peak_memory_stats(self.device)
         max_num_batched_tokens, max_model_len = self.config.max_num_batched_tokens, self.config.max_model_len
         seq_len = min(max_num_batched_tokens, max_model_len)
         num_seqs = min(max_num_batched_tokens // seq_len, self.config.max_num_seqs)
-        seqs = [Sequence([0] * seq_len) for _ in range(num_seqs)]
-        for seq in seqs:
-            seq.num_scheduled_tokens = seq_len
-        self.run(seqs)
+        self.run(StepInput.dummy(num_seqs, seq_len))
         self._dummy_sampler_run()
+        # Dummy steps read no block tables, so compile the input kernel's other variant here.
+        self._dummy_context(1, has_blocks=True)
         dev.empty_cache(self.device)
+
+    def _dummy_context(self, num_tokens: int, has_blocks: bool = False) -> dict:
+        """Return the attention context of one fresh prompt."""
+        step = StepInput.dummy(1, num_tokens)
+        step.is_dummy = not has_blocks
+        context = self._prepare(step).context
+        self._release(step)
+        return context
 
     @torch.inference_mode()
     def _dummy_sampler_run(self):
-        """Measure sampler memory with more sampling rows than the prefill warmup may use.
+        """Measure sampler memory with more logits rows than the prefill warmup may use.
 
         Each sequence needs one logits row plus one per draft token.
         """
-        num_logits = 1 + self.num_speculative_tokens
-        num_rows = max(min(self.config.max_num_seqs * num_logits, self.config.max_num_batched_tokens) // num_logits, 1)
+        num_rows = self.config.max_num_seqs * (1 + self.num_speculative_tokens)
+        num_rows = min(num_rows, self.config.max_num_batched_tokens)
         # Use random values because uninitialized hidden states could break the sampler.
-        hidden_states = torch.rand(num_rows * num_logits, self.config.hf_config.hidden_size)
+        hidden_states = torch.rand(num_rows, self.config.hf_config.hidden_size)
         with set_context(False):  # no logits_indices, so compute logits for every hidden-state row
             logits = self.model.compute_logits(hidden_states)
-        # Exercise non-greedy top-k/top-p sampling, whose sort allocates values and indices for the full vocabulary.
+        rows = torch.arange(num_rows)
         temperatures = torch.full((num_rows,), 0.5, dtype=torch.float32)
+        seeds = torch.zeros(num_rows, dtype=torch.int64)
+        # Exercise non-greedy top-k/top-p sampling, whose sort allocates values and indices for the full vocabulary.
         top_k = torch.full((num_rows,), logits.size(1) - 1, dtype=torch.int64)
         top_p = torch.full((num_rows,), 0.9, dtype=torch.float32)
         try:
-            if self.proposer is None:
-                self.sampler(logits, temperatures)  # also compile sampling without top-k or top-p filtering
-                self.sampler(logits, temperatures, top_k, top_p)
-            else:
-                num_draft_tokens = torch.full((num_rows,), self.num_speculative_tokens, dtype=torch.int64)
-                drafts = torch.zeros(num_rows * self.num_speculative_tokens, dtype=torch.int64)
-                self.rejection_sampler(
-                    logits, drafts, num_draft_tokens, temperatures, self.num_speculative_tokens, top_k, top_p
-                )
+            sample(logits, rows, rows, temperatures, seeds)  # also compile the kernel that scales by temperature
+            sample(logits, rows, rows, temperatures, seeds, top_k, top_p)
         except torch.OutOfMemoryError as error:
             raise RuntimeError(
                 f"out of memory warming up the sampler with {num_rows} rows; "
@@ -324,251 +307,79 @@ class ModelRunner:
         dev.synchronize(self.device)  # wait for pending device work
         dist.destroy_process_group()  # close distributed communication
 
-    def run(self, seqs: list[Sequence]) -> SampledTokens:
-        """Prepare inputs, run the model, and sample tokens. Return SampledTokens for the engine to fetch later."""
+    @torch.inference_mode()
+    def run(self, step: StepInput) -> SampledTokens:
+        """Update request state, run the model, and sample. Return SampledTokens for the engine to fetch later."""
         with record_function("prepare_batch"):
-            input_ids, positions, temperatures, context = self.prepare_batch(seqs)
-        with set_context(**context):
+            batch = self._prepare(step)
+        with set_context(**batch.context):
             with record_function("run_model"):
-                logits = self.run_model(input_ids, positions, context["is_prefill"])
+                logits = self.run_model(batch.input_ids, batch.positions, batch.context["is_prefill"])
             with record_function("sample"):
-                if self.proposer is not None:
-                    verified = self._verify(logits, temperatures)
-                    tokens = None
-                else:
-                    # Every rank samples from the same logits and seed, so each can supply its own next-step tokens.
-                    tokens = self.sampler(logits, temperatures, *self._top_k_top_p)
-        if self.proposer is not None:
+                sampled = self._sample(logits, batch)
+        if self.proposer is None:
+            self._advance(batch, sampled)
+            tokens = sampled
+        else:
             with record_function("propose"):
-                num_accepted = (verified >= 0).sum(dim=1) - 1
-                # B is the number of sampling rows; K is num_speculative_tokens. verified has shape [B, K + 1].
-                # Select the token after the accepted drafts in each row.
-                next_token_ids = verified.gather(1, num_accepted.unsqueeze(1)).squeeze(1)  # [B]
-                drafts = self.proposer.propose(
-                    self._draft_inputs, context, self._hidden_states, num_accepted, next_token_ids
-                )  # [B, K]
-            self.in_flight_drafts = InFlightDrafts(next_token_ids, drafts, self._spec_inputs[1] - num_accepted)
-            tokens = torch.cat([verified, drafts], dim=1)
-        pending = SampledTokens(tokens, self.device)
-        self._prev_tokens = pending
-        self._prev_rows = {seq.seq_id: i for i, seq in enumerate(self._sampling_rows)}
-        return pending
+                tokens = self._verify_and_propose(sampled, batch)
+        if step.is_dummy:
+            self._release(step)
+        return SampledTokens(tokens, self.device)
 
-    @property
-    def input_buffers(self) -> InputBuffers:
-        """Create input buffers on first use, including for test runners that skip __init__."""
-        buffers = self.__dict__.get("_input_buffers")
-        if buffers is None:
-            buffers = self._input_buffers = InputBuffers(self.device)
-        return buffers
+    def _prepare(self, step: StepInput) -> InputBatch:
+        self.state.update(step)
+        return prepare_batch(step, self.state, self.block_size, self.decodes_latents)
 
-    def prepare_batch(self, seqs: list[Sequence]):
-        """Build input tensors and attention context for a batch of prompt chunks, decode rows, or both.
+    def _release(self, step: StepInput):
+        for seq_id in step.seq_ids:
+            self.state.release(seq_id)
 
-        As in vLLM's _prepare_inputs, collect sequence data on the host and use NumPy for per-token calculations.
-        On CUDA, copy host inputs through reusable pinned buffers to device buffers. Replace pending token
-        and draft placeholders with values from the previous step's device tensors.
-        """
-        buffers = self.input_buffers
-        buffers.begin()
-        num_rows, block_size = len(seqs), self.block_size
-        # Start in scheduler order so sampled tokens can be returned in that order.
-        lens = np.fromiter((seq.num_scheduled_tokens for seq in seqs), np.int64, num_rows)
-        starts = np.fromiter((seq.num_cached_tokens for seq in seqs), np.int64, num_rows)
-        planned = np.fromiter((seq.num_planned_tokens for seq in seqs), np.int64, num_rows)
-        # A decode row runs its current token plus each draft, producing one logits row per position.
-        num_drafts = np.fromiter(
-            (0 if seq.is_prefill else seq.num_scheduled_tokens - 1 for seq in seqs), np.int64, num_rows
+    def _sample(self, logits: torch.Tensor, batch: InputBatch) -> torch.Tensor:
+        """Sample one token per logits row. Every rank has the same logits and seeds, so all draw the same tokens."""
+        state, rows = self.state, batch.sampling_state_rows_host
+        truncate = bool(state.top_k.host[rows].any() or (state.top_p.host[rows] < 1).any())
+        return sample(
+            logits,
+            batch.logits_state_rows,
+            batch.logits_positions,
+            state.temperature.tensor if state.temperature.host[rows].any() else None,
+            state.seeds.tensor,
+            state.top_k.tensor if truncate else None,
+            state.top_p.tensor if truncate else None,
         )
-        query_len = decode_query_len(lens, self.num_speculative_tokens)
-        # Put rows with length query_len first, preserving scheduler order within each group.
-        order = np.argsort(lens != query_len, kind="stable")  # order[batch_index] -> scheduler_index
-        batch = [seqs[i] for i in order]
-        row_of = np.empty(num_rows, np.int64)
-        row_of[order] = np.arange(num_rows)  # row_of[scheduler_index] -> batch_index
 
-        lens, starts = lens[order], starts[order]  # in batch order
-        # Sample only rows whose scheduled chunk reaches the end of their planned tokens.
-        sampling = np.flatnonzero(starts[row_of] + lens[row_of] >= planned)  # in scheduler order
-        # Initially compute positions for pending rows as if the previous step accepted every draft.
-        # Subtract rejected draft counts on the device unless attention planning needs exact lengths on the host.
-        in_flight = self.in_flight_drafts
-        moved = [i for i, seq in enumerate(batch) if seq.num_pending_tokens] if in_flight is not None else []
-        moved_src = [self._prev_row(batch[i]) for i in moved]
-        # A batch without prompts can use decode attention when all rows have the same query length and all
-        # MLA backends can decode cached latents. Other batches with drafts use the prefill path.
-        has_prompt = any(seq.is_prefill for seq in seqs)
-        uniform = not has_prompt and self.decodes_latents and bool((lens == query_len).all())
-        is_prefill = has_prompt or (bool(num_drafts.any()) and not uniform)
-        if moved and (not self.decodes_latents or (is_prefill and bool((lens[moved] != query_len).any()))):
-            # Latent expansion needs exact key lengths on the host, so wait for the previous step's rejection counts.
-            assert in_flight is not None
-            num_rejected = in_flight.num_rejected.tolist()
-            starts[moved] -= [num_rejected[src] for src in moved_src]
-            moved = []
-        ends = starts + lens
-        cu_q = np.zeros(num_rows + 1, np.int64)
-        np.cumsum(lens, out=cu_q[1:])
-        cu_k = np.zeros(num_rows + 1, np.int64)
-        np.cumsum(ends, out=cu_k[1:])
-        token_rows = np.repeat(np.arange(num_rows), lens)  # batch row for each flattened input token
-        # A token's sequence position is the chunk's start plus its offset within that chunk.
-        positions = starts[token_rows] + np.arange(cu_q[-1]) - cu_q[token_rows]
-
-        token_ids: list[int] = []
-        pending_dst: list[int] = []  # indices into this step's input_ids
-        pending_src: list[int] = []  # sampling rows in the previous step's tokens
-        draft_dst: list[int] = []
-        draft_src: list[int] = []  # indices into the flattened in-flight draft tensor
-        k = self.num_speculative_tokens
-        for seq, start, end in zip(batch, starts.tolist(), ends.tolist()):
-            if seq.is_prefill:
-                assert not seq.num_pending_tokens, "a prefill row carries a pending token"
-                token_ids.extend(seq[start:end])
-            else:
-                if seq.num_pending_tokens:
-                    # The current host token and drafts may be stale; replace them from device tensors below.
-                    src = self._prev_row(seq)
-                    pending_dst.append(len(token_ids))
-                    pending_src.append(src)
-                    if in_flight is not None:
-                        n = len(seq.spec_token_ids)
-                        draft_dst += range(len(token_ids) + 1, len(token_ids) + 1 + n)
-                        draft_src += range(src * k, src * k + n)
-                token_ids.append(seq.last_token)
-                token_ids.extend(seq.spec_token_ids)
-
-        sampling_drafts = num_drafts[sampling]
-        last_index = cu_q[1:] - 1
-        # Each sampling row needs logits for its drafts and one next token.
-        num_logits = sampling_drafts + 1
-        offsets = np.arange(num_logits.sum()) - np.repeat(np.cumsum(num_logits) - num_logits, num_logits)
-        logits_indices = np.repeat(last_index[row_of[sampling]] - sampling_drafts, num_logits) + offsets
-        sampling_rows = [seqs[i] for i in sampling.tolist()]
-        row_temperatures = [seq.temperature for seq in sampling_rows]
-
-        block_tables = slot_mapping = None
-        tables = [seq.block_table for seq in batch]
-        if any(tables):
-            table = np.full((num_rows, max(map(len, tables))), -1, np.int32)
-            for i, row in enumerate(tables):
-                table[i, : len(row)] = row
-            # A token's cache slot is its block's starting slot plus its offset within that block.
-            # Skip rows without blocks, as in warmup.
-            keep = np.fromiter(map(bool, tables), bool, num_rows)[token_rows]
-            kept = positions[keep]
-            blocks = table[token_rows[keep], kept // block_size].astype(np.int64)
-            slot_mapping = blocks * block_size + kept % block_size
-            block_tables = buffers.put("block_tables", table, torch.int32)
-        cu_seqlens_q, cu_seqlens_k = cu_q.tolist(), cu_k.tolist()
-        context = dict(
-            is_prefill=is_prefill,
-            cu_seqlens_q=buffers.put("cu_seqlens_q", cu_q, torch.int32),
-            cu_seqlens_k=buffers.put("cu_seqlens_k", cu_k, torch.int32),
-            max_seqlen_q=int(np.max(lens)),
-            max_seqlen_k=int(np.max(ends)),
-            cu_seqlens_q_host=cu_seqlens_q,
-            cu_seqlens_k_host=cu_seqlens_k,
-            slot_mapping=buffers.put("slot_mapping", [] if slot_mapping is None else slot_mapping, torch.int32),
-            context_lens=buffers.put("context_lens", ends, torch.int32),
-            block_tables=block_tables,
-            # Pure decode needs logits for every input token, so skip selecting individual hidden-state rows.
-            logits_indices=buffers.put("logits_indices", logits_indices, torch.int64) if is_prefill else None,
-            decode_query_len=query_len,
+    def _verify_and_propose(self, sampled: torch.Tensor, batch: InputBatch) -> torch.Tensor:
+        """Return each sampling row's kept drafts and next token, then its drafts for the next step."""
+        assert self.proposer is not None and batch.draft_inputs is not None
+        verified, num_accepted, last_token_ids = verify_drafts(
+            sampled,
+            batch.logits_sampling_rows,
+            batch.logits_columns,
+            self.state.draft_token_ids[batch.sampling_state_rows],
+            batch.num_draft_tokens,
         )
-        input_ids = buffers.put("input_ids", np.array(token_ids, np.int64), torch.int64)
-        positions_t = buffers.put("positions", positions, torch.int64)
-        all_greedy = all(temperature == 0 for temperature in row_temperatures)
-        temperatures = None if all_greedy else buffers.put("temperatures", row_temperatures, torch.float32)
-        # Pass both top_k and top_p or neither. The filters share one sort; passing both avoids compiling
-        # separate top-k-only and top-p-only sampler variants.
-        top_k = top_p = None
-        # A top_k at or past the vocab size filters nothing, and a huge one would overflow the tensor.
-        top_ks = [seq.top_k if 0 < seq.top_k < self.vocab_size else 0 for seq in sampling_rows]
-        if any(top_ks) or any(seq.top_p < 1 for seq in sampling_rows):
-            top_k = buffers.put("top_k", top_ks, torch.int64)
-            top_p = buffers.put("top_p", [seq.top_p for seq in sampling_rows], torch.float32)
-        self._top_k_top_p = (top_k, top_p)
-        if pending_dst:
-            if in_flight is not None:
-                prev = in_flight.next_token_ids
-            else:
-                assert self._prev_tokens is not None
-                prev = self._prev_tokens.device_tokens()
-            num_pending = len(pending_dst)
-            if pending_dst == list(range(num_pending)) == pending_src:
-                # Pending tokens occupy the first num_pending positions in both tensors.
-                # The previous tensor may have extra rows for requests that have since finished.
-                input_ids[:num_pending] = prev[:num_pending]
-            else:
-                dst = buffers.put("pending_dst", pending_dst, torch.int64)
-                src = buffers.put("pending_src", pending_src, torch.int64)
-                input_ids.index_copy_(0, dst, prev.index_select(0, src))
-        if draft_dst:
-            assert in_flight is not None
-            dst = buffers.put("draft_dst", draft_dst, torch.int64)
-            src = buffers.put("draft_src", draft_src, torch.int64)
-            input_ids.index_copy_(0, dst, in_flight.draft_token_ids.flatten().index_select(0, src))
-        if self.proposer is not None:
-            num_draft_tokens = buffers.put("num_draft_tokens", sampling_drafts, torch.int64)
-            # Each draft token follows the input position whose logits verify it.
-            is_draft = offsets < np.repeat(sampling_drafts, num_logits)
-            draft_token_ids = input_ids[buffers.put("draft_index", logits_indices[is_draft] + 1, torch.int64)]
-            self._spec_inputs = (draft_token_ids, num_draft_tokens)
-            samples = np.zeros(num_rows, bool)
-            samples[row_of[sampling]] = True
-            next_token_ids = [
-                -1 if row_samples else seq[end] for seq, end, row_samples in zip(batch, ends.tolist(), samples)
-            ]
-            self._draft_inputs = DraftInputs(
-                input_ids=input_ids,
-                positions=positions_t,
-                max_position=int(positions[last_index[row_of[sampling]]].max(initial=0)),
-                last_index=last_index,
-                next_token_ids=np.array(next_token_ids, np.int64),
-                sampling_rows=row_of[sampling],
-                num_draft_tokens=sampling_drafts,
-                block_table=table if block_tables is not None else None,
-            )
-        if moved:
-            assert in_flight is not None and block_tables is not None
-            self._move_back(context, positions_t, in_flight, token_rows, moved, moved_src, buffers)
-        buffers.end()
-        self._sampling_rows = sampling_rows
-        return input_ids, positions_t, temperatures, context
+        drafts = self.proposer.propose(
+            batch.draft_inputs, batch.context, self._hidden_states, num_accepted, last_token_ids
+        )
+        self._advance(batch, last_token_ids, drafts, batch.num_draft_tokens - num_accepted)
+        return torch.cat([verified, drafts], dim=1)
 
-    def _prev_row(self, seq: Sequence) -> int:
-        """Return this sequence's sampling row in the previous step."""
-        row = self._prev_rows.get(seq.seq_id) if self._prev_rows else None
-        assert row is not None, "a pending token but no row in the launched step"
-        return row
-
-    def _move_back(
+    def _advance(
         self,
-        context: dict,
-        positions: torch.Tensor,
-        in_flight: InFlightDrafts,
-        token_rows: np.ndarray,
-        moved: list[int],
-        moved_src: list[int],
-        buffers: InputBuffers,
+        batch: InputBatch,
+        last_token_ids: torch.Tensor,
+        drafts: torch.Tensor | None = None,
+        num_rejected: torch.Tensor | None = None,
     ):
-        """Adjust pending rows for drafts rejected by the previous step.
-
-        Subtract rejected draft counts from token positions and context lengths, then recompute cumulative
-        key lengths and cache slots on the device, as in vLLM's update_num_computed_tokens_for_batch_change.
-        Host lengths stay unchanged and remain upper bounds.
-        """
-        back = torch.zeros(len(context["context_lens"]), dtype=torch.int64, device=positions.device)
-        rejected = in_flight.num_rejected.index_select(0, buffers.put("moved_src", moved_src, torch.int64))
-        back.index_copy_(0, buffers.put("moved", moved, torch.int64), rejected)
-        token_rows_t = buffers.put("token_rows", token_rows, torch.int64)
-        positions -= back[token_rows_t]
-        context_lens, block_size = context["context_lens"], self.block_size
-        context_lens -= back.to(context_lens.dtype)  # update context["context_lens"]
-        context["cu_seqlens_k"][1:] = context_lens.cumsum(0)
-        blocks = context["block_tables"][token_rows_t, positions // block_size].long()
-        context["slot_mapping"].copy_(blocks * block_size + positions % block_size)
+        """Record on the device what this step computed, for the next step to read."""
+        state = self.state
+        num_computed_tokens = state.num_computed_tokens.tensor
+        num_computed_tokens.index_add_(0, batch.rows, batch.num_scheduled_tokens)
+        state.last_token_ids.index_copy_(0, batch.sampling_state_rows, last_token_ids)
+        if drafts is not None and num_rejected is not None:
+            state.draft_token_ids.index_copy_(0, batch.sampling_state_rows, drafts)
+            num_computed_tokens.index_add_(0, batch.sampling_state_rows, num_rejected, alpha=-1)
 
     def _step_kind(self, is_prefill: bool, num_tokens: int, query_len: int = 1) -> str:
         """Return "graph", "piecewise", or a label explaining why this step runs without a graph.
@@ -633,18 +444,6 @@ class ModelRunner:
             self.piecewise_vars, bucket, get_context(), input_ids=input_ids, positions=positions
         )
         return self.model(input_ids, positions)[:num_tokens]
-
-    def _verify(self, logits: torch.Tensor, temperatures: torch.Tensor | None) -> torch.Tensor:
-        """Return accepted drafts and the next token for each sampling row, padded with -1.
-
-        The result has shape [rows, num_speculative_tokens + 1]. Every rank verifies drafts because each rank
-        uses the result to run its drafter.
-        """
-        assert self.proposer is not None
-        draft_token_ids, num_draft_tokens = self._spec_inputs
-        return self.rejection_sampler(
-            logits, draft_token_ids, num_draft_tokens, temperatures, self.num_speculative_tokens, *self._top_k_top_p
-        )
 
     def kv_connector_step(self, metadata: KVConnectorMetadata) -> KVConnectorOutput | None:
         """Start KV loads, make outgoing blocks available, and collect completed transfers across ranks.
@@ -729,9 +528,7 @@ class ModelRunner:
         self.piecewise_vars = dict(input_ids=input_ids, positions=positions)
         for size in reversed(self.piecewise_bs):
             # Run attention eagerly between graph pieces, using a fresh prompt with cache writes disabled.
-            seq = Sequence([0] * size)
-            seq.num_scheduled_tokens = size
-            _, _, _, context = self.prepare_batch([seq])
+            context = self._dummy_context(size)
             context["slot_mapping"] = torch.full((size,), -1, dtype=torch.int32)
             with set_context(**context, piecewise_size=size):
                 self.model(input_ids[:size], positions[:size])

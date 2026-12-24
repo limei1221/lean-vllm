@@ -2,7 +2,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
 
-import numpy as np
 import torch
 from torch import nn
 
@@ -14,27 +13,21 @@ from lean_vllm.engine.cuda_graphs import (
     replay_full_graph,
     smallest_fitting,
 )
-from lean_vllm.engine.input_buffers import InputBuffers
 from lean_vllm.models.deepseek_mtp import DeepSeekMTP
 from lean_vllm.utils.context import Context, set_context
 
 
 @dataclass(slots=True)
 class DraftInputs:
-    """Target inputs and batch metadata needed by the drafter.
+    """Target inputs and batch metadata needed by the drafter, all on the device except max_position."""
 
-    last_index, next_token_ids, and block_table use batch order. sampling_rows maps sampling order to
-    batch indices, and num_draft_tokens uses sampling order.
-    """
-
-    input_ids: torch.Tensor  # target token ids on the device, including tokens not yet available on the host
-    positions: torch.Tensor  # target positions on the device, adjusted for previously rejected drafts
+    input_ids: torch.Tensor  # target token ids, including tokens not yet available on the host
+    positions: torch.Tensor  # target positions, adjusted for previously rejected drafts
     max_position: int  # host upper bound on the last token position across sampling rows, assuming all drafts kept
-    last_index: np.ndarray  # index of each batch row's last token in input_ids
-    next_token_ids: np.ndarray  # token after each non-sampling row's chunk; -1 for sampling rows
-    sampling_rows: np.ndarray  # batch indices of sampling rows, in sampling order
-    num_draft_tokens: np.ndarray  # number of drafts verified per sampling row, in sampling order
-    block_table: np.ndarray | None  # None in warmup, which has no cache
+    chunk_index: torch.Tensor  # index in input_ids of the last token of each prompt chunk that samples nothing
+    chunk_next_token_ids: torch.Tensor  # the prompt token after each of those chunks
+    verify_index: torch.Tensor  # index in input_ids of each sampling row's last token before its drafts
+    block_tables: torch.Tensor | None  # one row per sampling row; None in warmup, which has no cache
 
 
 class FirstPass(nn.Module):
@@ -88,7 +81,6 @@ class MTPProposer:
         self.max_model_len = max_model_len
         self.device = device
         self.first_pass = FirstPass(drafter, embed_tokens)
-        self.buffers = InputBuffers(device)  # separate buffers keep draft passes from overwriting target inputs
         self.graphs: dict[tuple[int, int], torch.cuda.CUDAGraph] = {}  # by MTP layer and batch size
 
     def compile(self, pool) -> None:
@@ -110,25 +102,12 @@ class MTPProposer:
         accepted drafts and next_token_ids supplies the token sampled after them. Both tensors stay on the device.
         """
         num_rows = num_accepted.size(0)
-        not_sampling = inputs.next_token_ids >= 0
-        buffers = self.buffers
-        buffers.begin()
-        fixed_index = buffers.put("fixed_index", inputs.last_index[not_sampling], torch.int64)
-        fixed_token_ids = buffers.put("fixed_token_ids", inputs.next_token_ids[not_sampling], torch.int64)
-        first_draft_index = inputs.last_index[inputs.sampling_rows] - inputs.num_draft_tokens
-        sample_index = buffers.put("first_draft_index", first_draft_index, torch.int64)
-        cu_seqlens_q = buffers.put("cu_seqlens_q", np.arange(num_rows + 1), torch.int32)
-        table = None
-        if inputs.block_table is not None:  # None in warmup
-            table = buffers.put("block_table", inputs.block_table[inputs.sampling_rows], torch.int32)
-        buffers.end()
-
         # Shift token ids to pair each target hidden state with the next token, then fix sequence boundaries.
         # At each sampling row's last kept position, use the newly sampled token. Only that position's output
         # produces the first draft; outputs at later, rejected positions are ignored.
         input_ids = inputs.input_ids.roll(-1)
-        input_ids[fixed_index] = fixed_token_ids
-        sample_index += num_accepted
+        input_ids[inputs.chunk_index] = inputs.chunk_next_token_ids
+        sample_index = inputs.verify_index + num_accepted
         input_ids[sample_index] = next_token_ids
         positions = inputs.positions
         with set_context(**{**context, "logits_indices": None}) as first_ctx:
@@ -138,8 +117,9 @@ class MTPProposer:
         if not num_rows:
             return torch.empty(0, self.num_speculative_tokens, dtype=torch.int64, device=input_ids.device)
         sample_positions = positions[sample_index]
+        cu_seqlens_q = torch.arange(num_rows + 1, dtype=torch.int32, device=input_ids.device)
         steps = [
-            self._step_context(sample_positions, table, cu_seqlens_q, inputs.max_position, step)
+            self._step_context(sample_positions, inputs.block_tables, cu_seqlens_q, inputs.max_position, step)
             for step in range(1, self.num_speculative_tokens)
         ]
         graph_bs = smallest_fitting(self.graph_bs, num_rows)

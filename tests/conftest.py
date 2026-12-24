@@ -5,13 +5,18 @@ from dataclasses import dataclass
 from functools import wraps
 from itertools import count
 
+import numpy as np
 import pytest
+import torch
 
+from lean_vllm.engine.input_batch import InputBatch, decode_query_len, prepare_batch
 from lean_vllm.engine.llm_engine import LLMEngine
 from lean_vllm.engine.metrics import Metrics
 from lean_vllm.engine.output import RequestOutput
-from lean_vllm.engine.scheduler import Scheduler
+from lean_vllm.engine.request_state import RequestState
+from lean_vllm.engine.scheduler import Scheduler, SchedulerOutput
 from lean_vllm.engine.sequence import Sequence
+from lean_vllm.engine.step_input import NewRequest, StepInput
 from lean_vllm.kv_transfer import KVConnectorOutput
 from lean_vllm.sampling_params import SamplingParams
 
@@ -50,7 +55,9 @@ class FakeSampledTokens:
 
 
 class FakeModelRunner:
-    """Stands in for ModelRunner: same call() surface, deterministic tokens, every batch recorded."""
+    """Stands in for ModelRunner: same call() surface, deterministic tokens, every batch recorded.
+
+    Its run() takes the scheduled sequences themselves; FakeLLMEngine builds no StepInput."""
 
     step_kind = "enforced"
 
@@ -92,6 +99,13 @@ class FakeModelRunner:
         pass
 
 
+class ScheduledSequences:
+    """Stands in for StepInputBuilder."""
+
+    def build(self, output: SchedulerOutput) -> list[Sequence]:
+        return output.scheduled
+
+
 class FakeLLMEngine(LLMEngine):
     """The production step loop with a fake runner and direct scheduler admission."""
 
@@ -101,6 +115,7 @@ class FakeLLMEngine(LLMEngine):
         self.config = config
         self.scheduler = Scheduler(config)
         self.model_runner = runner
+        self.step_inputs = ScheduledSequences()
         self.metrics = Metrics()
         self.last_output = None
         self.in_flight = None
@@ -140,6 +155,37 @@ class FakeEngine(FakeLLMEngine):
             for output in self.step():
                 outputs.setdefault(output.request_id, []).extend(output.token_ids)
         raise AssertionError("engine did not finish; a sequence is stuck")
+
+
+def batch_of(
+    seqs: list[Sequence], block_size: int, num_speculative_tokens: int = 0, decodes_latents: bool = True
+) -> InputBatch:
+    """The batch of these scheduled sequences, on a device that holds what their earlier steps would have left."""
+    has_blocks = any(seq.block_table for seq in seqs)
+    ids = [seq.seq_id for seq in seqs]
+    state = RequestState(len(seqs), 64, num_speculative_tokens, vocab_size=1000, device=torch.device("cpu"))
+    step = StepInput(
+        new=[NewRequest(seq.seq_id, seq.token_ids, seq.num_cached_tokens) for seq in seqs],
+        new_blocks=[(seq.seq_id, 0, seq.block_table) for seq in seqs],
+        seq_ids=ids,
+        num_computed_tokens=[seq.num_cached_tokens for seq in seqs],
+        num_scheduled_tokens=[seq.num_scheduled_tokens for seq in seqs],
+        is_prefill=[seq.is_prefill for seq in seqs],
+        samples=[seq.num_cached_tokens + seq.num_scheduled_tokens >= seq.num_planned_tokens for seq in seqs],
+        is_dummy=not has_blocks,
+    )
+    state.update(step)
+    for seq in seqs:
+        row = state.rows[seq.seq_id]
+        state.last_token_ids[row] = seq.token_ids[-1]
+        state.draft_token_ids[row, : len(seq.spec_token_ids)] = torch.tensor(seq.spec_token_ids, dtype=torch.int64)
+    return prepare_batch(step, state, block_size, decodes_latents)
+
+
+def batch_order(seqs: list[Sequence], num_speculative_tokens: int = 0) -> list[Sequence]:
+    """prepare_batch's row order: rows of decode_query_len first, scheduler order kept within each group."""
+    query_len = decode_query_len(np.array([seq.num_scheduled_tokens for seq in seqs]), num_speculative_tokens)
+    return sorted(seqs, key=lambda seq: seq.num_scheduled_tokens != query_len)
 
 
 def by_label(metric) -> dict:

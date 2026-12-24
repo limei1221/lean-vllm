@@ -467,7 +467,7 @@ class TestAdvanceAndReconcile:
         assert seq.num_cached_tokens == 8
         stepped = engine.scheduler.reconcile(rows, [1234])
         assert stepped == [seq]
-        assert seq.last_token == 1234
+        assert seq.token_ids[-1] == 1234
         assert seq.num_pending_tokens == 0
 
     def test_a_partial_prefill_reserves_nothing(self, make_engine):
@@ -496,7 +496,7 @@ class TestAdvanceAndReconcile:
         engine.scheduler._preempt(seq, SchedulerOutput())
         assert seq.num_pending_tokens == 0
         assert engine.scheduler.reconcile(rows, [1234]) == []
-        assert seq.last_token == 7  # prompt(8) is range(8), so the token never landed
+        assert seq.token_ids[-1] == 7  # prompt(8) is range(8), so the token never landed
 
     def test_a_row_aborted_since_the_launch_discards_its_token(self, make_engine):
         engine = make_engine()

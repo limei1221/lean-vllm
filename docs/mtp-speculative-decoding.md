@@ -53,15 +53,17 @@ its output hidden state and its own draft feed the next pass.
 
 ### Verification
 
-Greedy drafts make rejection sampling simple. With `p` the target's
-distribution after temperature, top-k and top-p:
+Greedy drafts make rejection sampling simple: sample every position from the
+target, then keep the drafts up to the first that differs. With `p` the target's
+distribution after temperature, top-k and top-p, this:
 
-- accept draft `d` with probability `p(d)`;
-- on rejection, sample from `p` with `d` removed, and stop;
-- if every draft is accepted, sample one bonus token.
+- accepts draft `d` with probability `p(d)`;
+- on rejection, has already sampled from `p` with `d` removed;
+- if every draft is accepted, adds one bonus token.
 
-The output follows the target's distribution exactly. With temperature 0, the
-output is identical with and without drafting.
+The output follows the target's distribution exactly. Sampling noise depends only
+on the [seed and position](model-runner.md#sampling), so a request gets the same
+tokens with and without drafting, up to floating-point differences.
 
 ### Example (k = 2)
 
@@ -81,14 +83,14 @@ A request last committed `x` at position `p` and holds drafts `d1, d2`.
 | `models/deepseek_mtp.py` | `DeepSeekMTP`: the MTP layers and their weight loading |
 | `spec_decode/rejection_sampler.py` | Verifies all drafts of a batch on the GPU |
 | `spec_decode/mtp_proposer.py` | Runs the drafter after each target step |
-| `engine/model_runner.py` | Builds verify batches, keeps drafts on the GPU between steps |
+| `engine/input_batch.py` | Builds verify batches |
+| `engine/request_state.py` | Keeps drafts on the GPU between steps |
 | `engine/scheduler.py` | Schedules 1 + k tokens per decoding request, reserves and releases cache slots |
 
 - **No host sync.** Verification, drafting and the next step's inputs stay on
   the GPU. With async scheduling, the scheduler assumes every draft is
-  accepted; the runner then shifts the next step back on the GPU by the number
-  rejected, as vLLM does. Rejected slots are released when the tokens reach
-  the host.
+  accepted; the runner corrects the next step's positions on the GPU, as vLLM
+  does. Rejected slots are released when the tokens reach the host.
 - **Drafter KV.** The first draft pass runs over every token the target ran,
   prompt chunks included, so the drafter's KV cache stays complete.
 - **CUDA graphs.** When every request verifies 1 + k tokens, the target replays

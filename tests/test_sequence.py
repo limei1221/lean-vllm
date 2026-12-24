@@ -1,7 +1,5 @@
 """Pending tokens: scheduled but not yet sampled on the host."""
 
-import pickle
-
 import pytest
 
 from lean_vllm.engine.sequence import Sequence
@@ -31,7 +29,6 @@ def test_committing_fills_the_reservation():
     seq.reserve_token()
     seq.commit_token(99)
     assert (seq.num_tokens, seq.num_planned_tokens, seq.num_pending_tokens) == (4, 4, 0)
-    assert seq.last_token == 99
     assert seq.token_ids == [10, 11, 12, 99]
 
 
@@ -40,7 +37,7 @@ def test_append_token_is_reserve_then_commit():
     other.reserve_token()
     other.commit_token(99)
     seq.append_token(99)
-    assert (seq.num_tokens, seq.last_token) == (other.num_tokens, other.last_token)
+    assert seq.token_ids == other.token_ids and seq.num_tokens == other.num_tokens
     assert seq.num_pending_tokens == 0
 
 
@@ -68,22 +65,6 @@ def test_blocks_cover_the_reserved_token():
     assert seq.num_blocks == 1
     seq.reserve_token()
     assert seq.num_blocks == 2
-
-
-def test_pending_count_survives_pickle():
-    """Rank 1 must agree with rank 0 about which rows sample."""
-    seq = make()
-    seq.reserve_token()
-    restored = pickle.loads(pickle.dumps(seq))
-    assert restored.num_pending_tokens == 1
-    assert restored.num_planned_tokens == 4
-
-
-def test_sampling_params_survive_pickle():
-    """Every rank samples, so each needs the row's id and sampling params."""
-    seq = Sequence([1, 2, 3], SamplingParams(temperature=0.7, top_k=5, top_p=0.9))
-    restored = pickle.loads(pickle.dumps(seq))
-    assert (restored.seq_id, restored.temperature, restored.top_k, restored.top_p) == (seq.seq_id, 0.7, 5, 0.9)
 
 
 def test_commit_without_reservation_raises():
